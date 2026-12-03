@@ -95,24 +95,30 @@ function global:Read-PSProfileEncoded {
     [OutputType([hashtable])]
     param([string]$Path)
     $byteArgs = $global:PSProfileByteArgs
-    $b = Get-Content -LiteralPath $Path -TotalCount 1024 -ReadCount 0 @byteArgs -ErrorAction SilentlyContinue
+    $readErr = $null
+    $b = Get-Content -LiteralPath $Path -TotalCount 1024 -ReadCount 0 @byteArgs -ErrorAction SilentlyContinue -ErrorVariable readErr
+    if ($readErr -and $readErr.Count) { return @{ Text = $null; Enc = 'UTF8'; Bom = $false; Error = $readErr[0].Exception.Message } }
     if ($null -eq $b) { $b = @() } elseif ($b -isnot [array]) { $b = @($b) }
     $enc = 'UTF8'
     $bom = $false
     if ($b.Count -ge 2 -and $b[0] -eq 0xFF -and $b[1] -eq 0xFE) { $enc = 'Unicode'; $bom = $true }
     elseif ($b.Count -ge 2 -and $b[0] -eq 0xFE -and $b[1] -eq 0xFF) { $enc = 'BigEndianUnicode'; $bom = $true }
     elseif ($b.Count -ge 3 -and $b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF) { $bom = $true }
-    if ($enc -eq 'UTF8' -and $b -contains 0) { return @{ Text = $null; Enc = $enc; Bom = $bom } }
-    $text = Get-Content -LiteralPath $Path -Raw -Encoding $enc -ErrorAction SilentlyContinue
-    if ($null -eq $text) { return @{ Text = ''; Enc = $enc; Bom = $bom } }
+    if ($enc -eq 'UTF8' -and $b -contains 0) { return @{ Text = $null; Enc = $enc; Bom = $bom; Error = $null } }
+    $readErr = $null
+    $text = Get-Content -LiteralPath $Path -Raw -Encoding $enc -ErrorAction SilentlyContinue -ErrorVariable readErr
+    if ($readErr -and $readErr.Count) { return @{ Text = $null; Enc = $enc; Bom = $bom; Error = $readErr[0].Exception.Message } }
+    if ($null -eq $text) { return @{ Text = ''; Enc = $enc; Bom = $bom; Error = $null } }
     if ($enc -eq 'UTF8' -and $text.IndexOf([char]0xFFFD) -ge 0) {
-        $text = Get-Content -LiteralPath $Path -Raw -Encoding $global:PSProfileAnsi -ErrorAction SilentlyContinue
+        $readErr = $null
+        $text = Get-Content -LiteralPath $Path -Raw -Encoding $global:PSProfileAnsi -ErrorAction SilentlyContinue -ErrorVariable readErr
+        if ($readErr -and $readErr.Count) { return @{ Text = $null; Enc = $global:PSProfileAnsi; Bom = $false; Error = $readErr[0].Exception.Message } }
         if ($null -eq $text) { $text = '' }
         $enc = $global:PSProfileAnsi
         $bom = $false
     }
     if ($text.IndexOf([char]0) -ge 0) { $text = $null }
-    @{ Text = $text; Enc = $enc; Bom = $bom }
+    @{ Text = $text; Enc = $enc; Bom = $bom; Error = $null }
 }
 
 function global:Read-PSProfileText {
@@ -156,8 +162,38 @@ function global:Get-PSProfileRels {
 function global:Join-PSProfilePart {
     [OutputType([string])]
     param([string]$Dir, [string]$Base, [string]$Target)
-    if ($Target.StartsWith('/')) { return Join-Path $Dir $Target.TrimStart('/') }
-    Join-Path (Join-Path $Dir $Base) $Target
+    if ([string]::IsNullOrWhiteSpace($Target)) { throw 'Office archive has an empty relationship target.' }
+    $clean = $Target -replace '\\', '/'
+    if ($clean -match '^[A-Za-z]:' -or $clean.StartsWith('//')) {
+        throw "Office archive target '$Target' is outside the archive."
+    }
+    $segs = @()
+    if (-not $clean.StartsWith('/')) {
+        foreach ($s in ($Base -replace '\\', '/').Split('/')) { if ($s -and $s -ne '.') { $segs += $s } }
+    }
+    foreach ($s in $clean.Split('/')) {
+        if (-not $s -or $s -eq '.') { continue }
+        if ($s -eq '..') {
+            if (-not $segs.Count) { throw "Office archive target '$Target' escapes the archive." }
+            if ($segs.Count -eq 1) { $segs = @() } else { $segs = @($segs[0..($segs.Count - 2)]) }
+        } else {
+            $segs += $s
+        }
+    }
+    if (-not $segs.Count) { throw "Office archive target '$Target' is empty." }
+    $full = $Dir
+    foreach ($s in $segs) { $full = Join-Path $full $s }
+    $rootFull = (Get-Item -LiteralPath $Dir -Force -ErrorAction Stop).FullName.TrimEnd('\', '/')
+    $resolved = $full
+    if (Test-Path -LiteralPath $full) {
+        $resolved = (Get-Item -LiteralPath $full -Force -ErrorAction Stop).FullName
+    }
+    $sep = '\'
+    if ($rootFull.StartsWith('/')) { $sep = '/' }
+    if (-not $resolved.ToLower().StartsWith($rootFull.ToLower() + $sep)) {
+        throw "Office archive target '$Target' escapes the archive."
+    }
+    $resolved
 }
 
 function global:Get-PSProfileRunText {
@@ -173,14 +209,14 @@ function global:ConvertFrom-PSProfileOffice([string]$Path) {
     $ext = ([regex]::Match($Path, '\.[^.\\/]*$').Value).ToLower()
     $ProgressPreference = 'SilentlyContinue'
     $tmp = Join-Path $env:TEMP ('ps-profile-' + (Get-Random))
-    New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+    New-Item -ItemType Directory -Path $tmp -Force -ErrorAction Stop | Out-Null
     try {
         $zip = Join-Path $tmp 'file.zip'
-        Copy-Item -LiteralPath $Path -Destination $zip
+        Copy-Item -LiteralPath $Path -Destination $zip -ErrorAction Stop
         $x = Join-Path $tmp 'x'
-        Expand-Archive -LiteralPath $zip -DestinationPath $x -Force
+        Expand-Archive -LiteralPath $zip -DestinationPath $x -Force -ErrorAction Stop
         if ($ext -eq '.docx') {
-            $xml = Get-Content -LiteralPath (Join-Path $x 'word/document.xml') -Raw -Encoding UTF8
+            $xml = Get-Content -LiteralPath (Join-Path $x 'word/document.xml') -Raw -Encoding UTF8 -ErrorAction Stop
             foreach ($p in [regex]::Matches($xml, '(?s)<w:p[ >].*?</w:p>')) {
                 $t = Get-PSProfileRunText $p.Value
                 if ($t.Trim()) { $t }
@@ -189,18 +225,18 @@ function global:ConvertFrom-PSProfileOffice([string]$Path) {
             $ss = @()
             $ssFile = Join-Path $x 'xl/sharedStrings.xml'
             if (Test-Path -LiteralPath $ssFile) {
-                $xml = Get-Content -LiteralPath $ssFile -Raw -Encoding UTF8
+                $xml = Get-Content -LiteralPath $ssFile -Raw -Encoding UTF8 -ErrorAction Stop
                 $ss = @(foreach ($si in [regex]::Matches($xml, '(?s)<si>(.*?)</si>')) {
                     $t = foreach ($m in [regex]::Matches($si.Groups[1].Value, '<t(?:\s[^>]*)?>([^<]*)</t>')) { $m.Groups[1].Value }
                     ConvertFrom-PSProfileXmlText (@($t) -join '')
                 })
             }
             $rels = Get-PSProfileRels (Join-Path $x 'xl/_rels/workbook.xml.rels')
-            $wb = Get-Content -LiteralPath (Join-Path $x 'xl/workbook.xml') -Raw -Encoding UTF8
+            $wb = Get-Content -LiteralPath (Join-Path $x 'xl/workbook.xml') -Raw -Encoding UTF8 -ErrorAction Stop
             foreach ($s in [regex]::Matches($wb, '<sheet\b[^>]*>')) {
                 $name = ConvertFrom-PSProfileXmlText (Get-PSProfileXmlAttr $s.Value 'name')
                 $file = Join-PSProfilePart $x 'xl' $rels[(Get-PSProfileXmlAttr $s.Value 'r:id')]
-                $xml = Get-Content -LiteralPath $file -Raw -Encoding UTF8
+                $xml = Get-Content -LiteralPath $file -Raw -Encoding UTF8 -ErrorAction Stop
                 foreach ($c in [regex]::Matches($xml, '(?s)<c\b([^>]*?)(?:/>|>(.*?)</c>)')) {
                     $body = $c.Groups[2].Value
                     if (-not $body) { continue }
@@ -219,12 +255,12 @@ function global:ConvertFrom-PSProfileOffice([string]$Path) {
             }
         } elseif ($ext -eq '.pptx') {
             $rels = Get-PSProfileRels (Join-Path $x 'ppt/_rels/presentation.xml.rels')
-            $pres = Get-Content -LiteralPath (Join-Path $x 'ppt/presentation.xml') -Raw -Encoding UTF8
+            $pres = Get-Content -LiteralPath (Join-Path $x 'ppt/presentation.xml') -Raw -Encoding UTF8 -ErrorAction Stop
             $n = 0
             foreach ($s in [regex]::Matches($pres, '<p:sldId\b[^>]*>')) {
                 $n++
                 $file = Join-PSProfilePart $x 'ppt' $rels[(Get-PSProfileXmlAttr $s.Value 'r:id')]
-                $xml = Get-Content -LiteralPath $file -Raw -Encoding UTF8
+                $xml = Get-Content -LiteralPath $file -Raw -Encoding UTF8 -ErrorAction Stop
                 $shapes = $xml -split '<p:cNvPr\b'
                 for ($i = 1; $i -lt $shapes.Count; $i++) {
                     $name = ConvertFrom-PSProfileXmlText (Get-PSProfileXmlAttr ($shapes[$i] -replace '(?s)>.*', '') 'name')
@@ -607,6 +643,65 @@ function global:Get-PSProfileTree {
     }
 }
 
+function global:Get-PSProfileIndexedDirState {
+    [OutputType([hashtable])]
+    param([string]$Dir, [string]$StopAt, [hashtable]$RootRepo, [hashtable]$Cache)
+    $key = $Dir.TrimEnd('\', '/').ToLower()
+    if ($Cache.ContainsKey($key)) { return $Cache[$key] }
+    $stopKey = $StopAt.TrimEnd('\', '/').ToLower()
+    if ($key -eq $stopKey -or -not $Dir) {
+        $inRepo = [bool]$RootRepo.InRepo
+        $rules = @($RootRepo.Rules)
+        if ($inRepo) {
+            $gi = Join-Path $Dir '.gitignore'
+            if (Test-Path -LiteralPath $gi -PathType Leaf) { $rules += @(Get-PSProfileIgnoreFile $gi $Dir) }
+        }
+        $state = @{ InRepo = $inRepo; Rules = $rules; Ignored = $false }
+        $Cache[$key] = $state
+        return $state
+    }
+    $parent = Split-Path -Parent $Dir
+    $pState = Get-PSProfileIndexedDirState $parent $StopAt $RootRepo $Cache
+    if ($pState.Ignored) {
+        $state = @{ InRepo = $pState.InRepo; Rules = @(); Ignored = $true }
+        $Cache[$key] = $state
+        return $state
+    }
+    $leaf = Split-Path -Leaf $Dir
+    if ($pState.InRepo -and ($leaf -eq '.git' -or ($pState.Rules.Count -and (Test-PSProfileIgnored $Dir $true $pState.Rules)))) {
+        $state = @{ InRepo = $true; Rules = @(); Ignored = $true }
+        $Cache[$key] = $state
+        return $state
+    }
+    $inRepo = $pState.InRepo
+    $rules = @($pState.Rules)
+    $ownGit = Join-Path $Dir '.git'
+    if (Test-Path -LiteralPath $ownGit) {
+        $inRepo = $true
+        $rules = @(Get-PSProfileIgnoreFile (Join-Path (Join-Path $ownGit 'info') 'exclude') $Dir)
+    }
+    if ($inRepo) {
+        $gi = Join-Path $Dir '.gitignore'
+        if (Test-Path -LiteralPath $gi -PathType Leaf) { $rules += @(Get-PSProfileIgnoreFile $gi $Dir) }
+    }
+    $state = @{ InRepo = $inRepo; Rules = $rules; Ignored = $false }
+    $Cache[$key] = $state
+    $state
+}
+
+function global:Test-PSProfileIndexedIgnored {
+    [OutputType([bool])]
+    param([string]$Path, [bool]$IsDir, [string]$StopAt, [hashtable]$RootRepo, [hashtable]$Cache)
+    $parent = Split-Path -Parent $Path
+    $pState = Get-PSProfileIndexedDirState $parent $StopAt $RootRepo $Cache
+    if ($pState.Ignored) { return $true }
+    if (-not $pState.InRepo) { return $false }
+    $leaf = Split-Path -Leaf $Path
+    if ($leaf -eq '.git') { return $true }
+    if ($pState.Rules.Count -and (Test-PSProfileIgnored $Path $IsDir $pState.Rules)) { return $true }
+    $false
+}
+
 function global:Find-PSProfileFile {
     [CmdletBinding()]
     param(
@@ -622,6 +717,8 @@ function global:Find-PSProfileFile {
         [switch]$Meta,
         [int]$Limit = 0
     )
+    try { $null = '' -match $Pattern }
+    catch { Write-Error "fd: '$Pattern' is not a valid pattern."; return }
     $filter = $Ext -or $Changed -or $Size
     $onlyDirs = $Type -like 'd*'
     $onlyFiles = $filter -or $Type -like 'f*'
@@ -648,11 +745,7 @@ function global:Find-PSProfileFile {
     if (-not $root) {
         $take = [int]::MaxValue
         if ($Limit -gt 0) { $take = $Limit }
-        $scan = @(if ($UseIgnore) {
-            Get-PSProfileTree $typed -SkipHidden:$SkipHidden -UseIgnore | Where-Object { $isDir = [int]$_.Attributes -band 16; -not ($onlyFiles -and $isDir) -and -not ($onlyDirs -and -not $isDir) } | Select-Object -First $take
-        } else {
-            Get-ChildItem -LiteralPath $typed -Recurse -Force:(-not $SkipHidden) -File:$onlyFiles -Directory:$onlyDirs -ErrorAction SilentlyContinue | Select-Object -First $take
-        })
+        $scan = @(Get-PSProfileTree $typed -SkipHidden:$SkipHidden -UseIgnore:$UseIgnore | Where-Object { $isDir = [int]$_.Attributes -band 16; -not ($onlyFiles -and $isDir) -and -not ($onlyDirs -and -not $isDir) } | Select-Object -First $take)
         $scanLength = $typed.TrimEnd('\', '/').Length
         if ($Limit -gt 0 -and $scan.Count -ge $Limit) { Write-Warning "fd: stopped after $Limit items. Give a smaller folder." }
         foreach ($i in $scan) {
@@ -674,24 +767,34 @@ function global:Find-PSProfileFile {
     $sep = $root.Sep
     $uncPrefix = $unc.TrimEnd($sep) + $sep
     $typedPrefix = $typed.TrimEnd('\', '/') + $sep
-    $full = $Pattern
-    if ($full.StartsWith('^')) { $full = '(?:^|[\\/])' + $full.Substring(1) }
     $hits = @($lines)
-    if ($full -ne '.') { $hits = $hits -match $full }
+    if ($Pattern -ne '.' -and $Pattern -notmatch '\\[AZz]') {
+        if (-not $Pattern.Contains('^')) {
+            $hits = $hits -match $Pattern
+        } elseif (-not $Pattern.Contains('[')) {
+            $full = $Pattern -replace '(^|(?<!\\)(?:\\\\)*)\^', '$1(?:^|[\\/])'
+            $hits = $hits -match $full
+        }
+    }
     $hits = $hits -like ("*`t" + ($uncPrefix -replace '([\[\]\*\?`])', '`$1') + '*')
     if ($extRx) { $hits = $hits -match $extRx }
     if ($since) { $hits = $hits -ge $since }
+    $rootRepo = $null
+    $ignoreCache = @{}
+    if ($UseIgnore) { $rootRepo = Get-PSProfileRepoRules $typed }
     foreach ($h in $hits) {
         $f = $h.Split("`t")
         $leaf = $f[2].Substring($f[2].LastIndexOf($sep) + 1)
         if ($leaf -notmatch $Pattern) { continue }
         if ($caseSensitive -and $leaf -cnotmatch $Pattern) { continue }
         if ($SkipHidden -and $f[2].Substring($uncPrefix.Length) -match $hiddenRx) { continue }
-        if ($onlyFiles -and -not $f[1]) { continue }
-        if ($onlyDirs -and $f[1]) { continue }
+        $isDir = -not $f[1]
+        if ($onlyFiles -and $isDir) { continue }
+        if ($onlyDirs -and -not $isDir) { continue }
         if ($min -ge 0 -and [long]$f[1] -lt $min) { continue }
         if ($max -ge 0 -and [long]$f[1] -gt $max) { continue }
         $p = $typedPrefix + $f[2].Substring($uncPrefix.Length)
+        if ($UseIgnore -and (Test-PSProfileIndexedIgnored $p $isDir $typed $rootRepo $ignoreCache)) { continue }
         if ($Meta) { $f[0] + "`t" + $f[1] + "`t" + $p } else { $p }
     }
 }
@@ -849,11 +952,13 @@ function global:rg {
             if ($ext -eq '.doc' -or $ext -eq '.xls' -or $ext -eq '.ppt') { $skipped.Legacy++; return }
             if ($file.Length -gt $MaxSizeMB * 1MB) { $skipped.Large++; return }
             if ($Office -and ($ext -eq '.docx' -or $ext -eq '.xlsx' -or $ext -eq '.pptx')) {
-                $lines = @(ConvertFrom-PSProfileOffice $file.FullName)
+                try { $lines = @(ConvertFrom-PSProfileOffice $file.FullName) }
+                catch { Write-Warning "rg: could not read Office file '$($file.FullName)'. $($_.Exception.Message)"; return }
             } else {
-                $text = Read-PSProfileText $file.FullName
-                if ($null -eq $text) { return }
-                $lines = Split-PSProfileLines $text
+                $source = Read-PSProfileEncoded $file.FullName
+                if ($source.Error) { Write-Warning "rg: could not read '$($file.FullName)'. $($source.Error)"; return }
+                if ($null -eq $source.Text) { return }
+                $lines = Split-PSProfileLines $source.Text
             }
             if (-not $InvertMatch) {
                 if ($ignore) { $any = @($lines) -match $rx } else { $any = @($lines) -cmatch $rx }
@@ -1105,17 +1210,42 @@ function global:Read-PSProfileZ {
     param()
     $db = @{}
     if (Test-Path -LiteralPath $global:PSProfileZFile) {
-        foreach ($line in (Get-Content -LiteralPath $global:PSProfileZFile -Encoding UTF8)) {
-            $f = $line.Split("`t")
-            if ($f.Count -ge 3) { $db[$f[0]] = @{ Rank = [double]$f[1]; Time = [long]$f[2] } }
+        try {
+            foreach ($line in @(Get-Content -LiteralPath $global:PSProfileZFile -Encoding UTF8 -ErrorAction Stop)) {
+                if (-not $line) { continue }
+                $f = $line.Split("`t")
+                if ($f.Count -ge 3) {
+                    try {
+                        $rank = [double]$f[1]
+                        $ts = [long]$f[2]
+                        if (-not [double]::IsNaN($rank) -and -not [double]::IsInfinity($rank)) {
+                            $db[$f[0]] = @{ Rank = $rank; Time = $ts }
+                        }
+                    } catch { continue }
+                }
+            }
+        } catch {
+            Write-Warning "z: could not read '$global:PSProfileZFile'. $($_.Exception.Message)"
         }
     }
     $db
 }
 
 function global:Save-PSProfileZ([hashtable]$Db) {
-    $lines = foreach ($k in $Db.Keys) { '{0}{1}{2}{1}{3}' -f $k, "`t", $Db[$k].Rank, $Db[$k].Time }
-    Set-Content -LiteralPath $global:PSProfileZFile -Value @($lines) -Encoding UTF8
+    $inv = [cultureinfo]::InvariantCulture
+    $lines = foreach ($k in $Db.Keys) {
+        $rank = ([double]$Db[$k].Rank).ToString('G17', $inv)
+        $ts = ([long]$Db[$k].Time).ToString($inv)
+        "$k`t$rank`t$ts"
+    }
+    $tmp = $global:PSProfileZFile + '.' + $PID + '.' + (Get-Random) + '.tmp'
+    try {
+        Set-Content -LiteralPath $tmp -Value @($lines) -Encoding UTF8 -ErrorAction Stop
+        Move-Item -LiteralPath $tmp -Destination $global:PSProfileZFile -Force -ErrorAction Stop
+    } catch {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        throw
+    }
 }
 
 function global:Get-PSProfileNow {
@@ -1201,7 +1331,7 @@ function global:cd {
     if ($args.Count -and $MyInvocation.CommandOrigin -eq 'Runspace' -and $loc.Provider.Name -eq 'FileSystem') { Add-PSProfileZ $loc.ProviderPath }
 }
 
-function global:Get-PSProfileDiff([string[]]$A, [string[]]$B) {
+function global:Get-PSProfileDiff([string[]]$A, [string[]]$B, [int]$MaxEditDistance = 1000) {
     $lenA = $A.Count
     $lenB = $B.Count
     $pre = 0
@@ -1219,7 +1349,9 @@ function global:Get-PSProfileDiff([string[]]$A, [string[]]$B) {
         $v = @{ 1 = 0 }
         $trace = @{}
         $done = $false
-        for ($d = 0; -not $done; $d++) {
+        $limit = $coreA + $coreB
+        if ($MaxEditDistance -gt 0 -and $MaxEditDistance -lt $limit) { $limit = $MaxEditDistance }
+        for ($d = 0; -not $done -and $d -le $limit; $d++) {
             $trace[$d] = $v.Clone()
             for ($k = - $d; $k -le $d; $k += 2) {
                 if ($k -eq - $d -or ($k -ne $d -and $v[$k - 1] -lt $v[$k + 1])) { $x = $v[$k + 1] } else { $x = $v[$k - 1] + 1 }
@@ -1229,35 +1361,41 @@ function global:Get-PSProfileDiff([string[]]$A, [string[]]$B) {
                 if ($x -ge $coreA -and $y -ge $coreB) { $done = $true; break }
             }
         }
-        $x = $coreA
-        $y = $coreB
-        $rev = @(for ($d = $d - 1; $d -ge 0; $d--) {
-            $vd = $trace[$d]
-            $k = $x - $y
-            if ($k -eq - $d -or ($k -ne $d -and $vd[$k - 1] -lt $vd[$k + 1])) { $pk = $k + 1 } else { $pk = $k - 1 }
-            $px = $vd[$pk]
-            $py = $px - $pk
-            while ($x -gt $px -and $y -gt $py -and $x -gt 0 -and $y -gt 0) {
-                $x--; $y--
-                @{ T = ' '; A = $pre + $x; B = $pre + $y }
-            }
-            if ($d -gt 0) {
-                if ($x -eq $px) { @{ T = '+'; A = $pre + $px; B = $pre + $py } }
-                else { @{ T = '-'; A = $pre + $px; B = $pre + $py } }
-                $x = $px
-                $y = $py
-            }
-        })
-        for ($i = $rev.Count - 1; $i -ge 0; $i--) { $rev[$i] }
+        if (-not $done) {
+            for ($i = 0; $i -lt $coreA; $i++) { @{ T = '-'; A = $pre + $i; B = $pre } }
+            for ($j = 0; $j -lt $coreB; $j++) { @{ T = '+'; A = $pre + $coreA; B = $pre + $j } }
+        } else {
+            $x = $coreA
+            $y = $coreB
+            $rev = @(for ($d = $d - 1; $d -ge 0; $d--) {
+                $vd = $trace[$d]
+                $k = $x - $y
+                if ($k -eq - $d -or ($k -ne $d -and $vd[$k - 1] -lt $vd[$k + 1])) { $pk = $k + 1 } else { $pk = $k - 1 }
+                $px = $vd[$pk]
+                $py = $px - $pk
+                while ($x -gt $px -and $y -gt $py -and $x -gt 0 -and $y -gt 0) {
+                    $x--; $y--
+                    @{ T = ' '; A = $pre + $x; B = $pre + $y }
+                }
+                if ($d -gt 0) {
+                    if ($x -eq $px) { @{ T = '+'; A = $pre + $px; B = $pre + $py } }
+                    else { @{ T = '-'; A = $pre + $px; B = $pre + $py } }
+                    $x = $px
+                    $y = $py
+                }
+            })
+            for ($i = $rev.Count - 1; $i -ge 0; $i--) { $rev[$i] }
+        }
     }
     for ($i = 0; $i -lt $suf; $i++) { @{ T = ' '; A = $lenA - $suf + $i; B = $lenB - $suf + $i } }
 }
 
 function global:Get-PSProfileFileLines([string]$Path) {
     if ($Path -match '\.(docx|xlsx|pptx)$') { return , @(ConvertFrom-PSProfileOffice (Get-PSProfileFullPath $Path)) }
-    $text = Read-PSProfileText $Path
-    if ($null -eq $text) { throw "'$Path' is a binary file." }
-    $lines = Split-PSProfileLines $text
+    $source = Read-PSProfileEncoded $Path
+    if ($source.Error) { throw "Cannot read '$Path': $($source.Error)" }
+    if ($null -eq $source.Text) { throw "'$Path' is a binary file." }
+    $lines = Split-PSProfileLines $source.Text
     , $lines
 }
 
@@ -1538,8 +1676,17 @@ function global:Test-PSProfileWholeShare {
     [OutputType([bool])]
     param([string]$Full)
     $unc = ConvertTo-PSProfileUnc $Full
-    $root = Find-PSProfileRoot $unc
-    $unc -match '^\\\\[^\\]+\\[^\\]+\\?$' -or [bool]($root -and $unc.TrimEnd('\', '/') -eq $root.Unc)
+    if ($unc -match '^\\\\[^\\]+\\[^\\]+\\?$') { return $true }
+    $u = $unc.TrimEnd('\', '/').ToLower()
+    foreach ($r in $global:PSProfileRoots) {
+        $ru = $r.Unc.TrimEnd('\', '/').ToLower()
+        if ($u -eq $ru) { return $true }
+        $prefix = $u
+        if ($prefix -and -not $prefix.EndsWith($r.Sep)) { $prefix += $r.Sep }
+        elseif (-not $prefix) { $prefix = $r.Sep }
+        if ($ru.StartsWith($prefix)) { return $true }
+    }
+    $false
 }
 
 function global:Get-PSProfileReplacer {
@@ -1605,12 +1752,33 @@ function global:Write-PSProfileEncoded {
     Set-Content -LiteralPath $Path -Value $Text -NoNewline -Encoding $enc -Force -ErrorAction Stop
 }
 
+function global:Lock-PSProfileUndo {
+    [OutputType([string])]
+    param([string]$UndoDir)
+    $lock = $UndoDir + '.lock'
+    if (Test-Path -LiteralPath $lock) {
+        $owner = Get-Content -LiteralPath $lock -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($owner -match '^\d+$' -and (Get-Process -Id $owner -ErrorAction SilentlyContinue)) {
+            throw 'Another sd or sd-undo is already running.'
+        }
+        Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue
+    }
+    try { New-Item -ItemType File -Path $lock -Value "$PID" -ErrorAction Stop | Out-Null }
+    catch { throw 'Another sd or sd-undo is already running.' }
+    $lock
+}
+
+function global:Unlock-PSProfileUndo([string]$Lock) {
+    if ($Lock) { Remove-Item -LiteralPath $Lock -Force -ErrorAction SilentlyContinue }
+}
+
 # The first copy of a run moves the undo folder of the last run to sd-undo.prev.
 # The new copies go to sd-undo. When the run changes a file, sd-undo.prev goes away.
 # When the write fails and the file keeps its original bytes, the old folder comes back.
 function global:Save-PSProfileUndo([string]$Copy, [hashtable]$Undo) {
     if (-not $Undo.Ready) {
         if ($Undo.Stuck) { throw "The undo copies of the last run are at '$($Undo.Dir).prev'. sd changes no more files in this run." }
+        if (-not $Undo.Lock) { $Undo.Lock = Lock-PSProfileUndo $Undo.Dir }
         $prev = $Undo.Dir + '.prev'
         Remove-Item -LiteralPath $prev -Recurse -Force -ErrorAction SilentlyContinue
         if (Test-Path -LiteralPath $prev) { throw "Cannot remove '$prev'." }
@@ -1709,33 +1877,39 @@ function global:sd-undo {
     [CmdletBinding()]
     param()
     $dir = $global:PSProfileSdUndoDir
-    $manifest = Join-Path $dir 'manifest.txt'
-    if (-not (Test-Path -LiteralPath $manifest)) { Write-Host 'sd-undo: nothing to undo.' -ForegroundColor DarkGray; return }
-    $left = @()
-    $restored = 0
-    foreach ($line in @(Get-Content -LiteralPath $manifest -Encoding UTF8)) {
-        $f = $line.Split("`t")
-        $copy = Join-Path $dir $f[0]
-        $now = ''
-        try { $now = Get-PSProfileHash $f[3] } catch { $now = '' }
-        if ($now -and $now -eq $f[1]) { continue }
-        if ($now -ne $f[2]) {
-            Write-Warning "sd-undo: skipped '$($f[3])'. The file changed after sd ran. A copy of the original is at '$copy'."
-            $left += $line
-            continue
+    try { $lock = Lock-PSProfileUndo $dir }
+    catch { Write-Error "sd-undo: $($_.Exception.Message)"; return }
+    try {
+        $manifest = Join-Path $dir 'manifest.txt'
+        if (-not (Test-Path -LiteralPath $manifest)) { Write-Host 'sd-undo: nothing to undo.' -ForegroundColor DarkGray; return }
+        $left = @()
+        $restored = 0
+        foreach ($line in @(Get-Content -LiteralPath $manifest -Encoding UTF8)) {
+            $f = $line.Split("`t")
+            $copy = Join-Path $dir $f[0]
+            $now = ''
+            try { $now = Get-PSProfileHash $f[3] } catch { $now = '' }
+            if ($now -and $now -eq $f[1]) { continue }
+            if ($now -ne $f[2]) {
+                Write-Warning "sd-undo: skipped '$($f[3])'. The file changed after sd ran. A copy of the original is at '$copy'."
+                $left += $line
+                continue
+            }
+            try {
+                Copy-PSProfileBytes $copy $f[3]
+                if ((Get-PSProfileHash $f[3]) -ne $f[1]) { throw 'The bytes on disk are not the original.' }
+                $restored++
+            } catch {
+                Write-Warning "sd-undo: could not restore '$($f[3])'. A copy of the original is at '$copy'. $($_.Exception.Message)"
+                $left += $line
+            }
         }
-        try {
-            Copy-PSProfileBytes $copy $f[3]
-            if ((Get-PSProfileHash $f[3]) -ne $f[1]) { throw 'The bytes on disk are not the original.' }
-            $restored++
-        } catch {
-            Write-Warning "sd-undo: could not restore '$($f[3])'. A copy of the original is at '$copy'. $($_.Exception.Message)"
-            $left += $line
-        }
+        if ($left.Count) { Set-Content -LiteralPath $manifest -Value $left -Encoding UTF8 }
+        else { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+        Write-Host ('sd-undo: restored {0} file(s), {1} not restored.' -f $restored, $left.Count) -ForegroundColor Cyan
+    } finally {
+        Unlock-PSProfileUndo $lock
     }
-    if ($left.Count) { Set-Content -LiteralPath $manifest -Value $left -Encoding UTF8 }
-    else { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
-    Write-Host ('sd-undo: restored {0} file(s), {1} not restored.' -f $restored, $left.Count) -ForegroundColor Cyan
 }
 
 function global:sd {
@@ -1761,7 +1935,7 @@ function global:sd {
         $r = Get-PSProfileReplacer -Command 'sd' -Pattern $Pattern -Replacement $Replacement -IgnoreCase:$IgnoreCase -CaseSensitive:$CaseSensitive -SimpleMatch:$SimpleMatch -Word:$Word
         $n = @{ Files = 0; Lines = 0; Written = 0; Failed = 0; ReadOnly = 0; Large = 0; Office = 0; Given = 0 }
         $done = @{}
-        $undo = @{ Dir = $global:PSProfileSdUndoDir; Ready = $false; N = 0; Prev = ''; Kept = $false; Stuck = $false }
+        $undo = @{ Dir = $global:PSProfileSdUndoDir; Ready = $false; N = 0; Prev = ''; Kept = $false; Stuck = $false; Lock = '' }
         $globRules = @(foreach ($g in $Glob) { if ($g) { ConvertTo-PSProfileIgnoreRule $g '' } })
         $edit = {
             param($file, $rel)
@@ -1774,6 +1948,7 @@ function global:sd {
             if ($file.Extension -match '^\.(docx|xlsx|pptx|doc|xls|ppt)$') { $n.Office++; return }
             if ($file.Length -gt $MaxSizeMB * 1MB) { $n.Large++; return }
             $source = Read-PSProfileEncoded $file.FullName
+            if ($source.Error) { Write-Warning "sd: could not read '$($file.FullName)'. $($source.Error)"; return }
             $text = $source.Text
             if (-not $text) { return }
             $parts = $text -split '(\r\n|\n|\r)'
@@ -1819,18 +1994,23 @@ function global:sd {
         }
     }
     end {
-        if (-not $r) { return }
-        if (-not $n.Given -and -not $MyInvocation.ExpectingInput) { & $editPath '.' }
-        if ($n.Office -or $n.Large) { Write-Warning ('sd: skipped {0} Office file(s) and {1} file(s) over {2} MB.' -f $n.Office, $n.Large, $MaxSizeMB) }
-        if ($n.ReadOnly) { Write-Warning ('sd: skipped {0} read-only file(s).' -f $n.ReadOnly) }
-        if (-not $n.Files) { Write-Host 'sd: no matches.' -ForegroundColor DarkGray; return }
-        if ($Apply) {
-            $failed = ''
-            if ($n.Failed) { $failed = ' {0} file(s) failed.' -f $n.Failed }
-            Write-Host (('sd: changed {0} of {1} file(s), {2} line(s) found.' -f $n.Written, $n.Files, $n.Lines) + $failed) -ForegroundColor Cyan
-            if ($n.Written) { Write-Host 'Run sd-undo to restore the files.' -ForegroundColor DarkGray }
-        } else {
-            Write-Host ('sd: preview of {0} line(s) in {1} file(s). No file changed. Add -Apply to write.' -f $n.Lines, $n.Files) -ForegroundColor Cyan
+        try {
+            if (-not $r) { return }
+            if (-not $n.Given -and -not $MyInvocation.ExpectingInput) { & $editPath '.' }
+            if ($n.Office -or $n.Large) { Write-Warning ('sd: skipped {0} Office file(s) and {1} file(s) over {2} MB.' -f $n.Office, $n.Large, $MaxSizeMB) }
+            if ($n.ReadOnly) { Write-Warning ('sd: skipped {0} read-only file(s).' -f $n.ReadOnly) }
+            if (-not $n.Files) { Write-Host 'sd: no matches.' -ForegroundColor DarkGray; return }
+            if ($Apply) {
+                $failed = ''
+                if ($n.Failed) { $failed = ' {0} file(s) failed.' -f $n.Failed }
+                Write-Host (('sd: changed {0} of {1} file(s), {2} line(s) found.' -f $n.Written, $n.Files, $n.Lines) + $failed) -ForegroundColor Cyan
+                if ($n.Written) { Write-Host 'Run sd-undo to restore the files.' -ForegroundColor DarkGray }
+            } else {
+                Write-Host ('sd: preview of {0} line(s) in {1} file(s). No file changed. Add -Apply to write.' -f $n.Lines, $n.Files) -ForegroundColor Cyan
+            }
+        } finally {
+            Unlock-PSProfileUndo $undo.Lock
+            $undo.Lock = ''
         }
     }
 }
@@ -2316,7 +2496,9 @@ function global:wc([Alias('l')][switch]$Lines, [Alias('w')][switch]$Words, [Alia
     $texts = @(if ($paths.Count) {
         foreach ($p in $paths) {
             if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { Write-Error "wc: '$p' not found."; continue }
-            @{ Path = $p; Text = Read-PSProfileText $p }
+            $source = Read-PSProfileEncoded $p
+            if ($source.Error) { Write-Error "wc: could not read '$p'. $($source.Error)"; continue }
+            @{ Path = $p; Text = $source.Text }
         }
     } else {
         $pipedLines = @($input | ForEach-Object { "$_" })
