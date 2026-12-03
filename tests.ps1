@@ -1133,6 +1133,160 @@ try {
             Pop-Location
         }
     }
+
+    Test-Case 'unreadable files warn or error in rg, sd, bat, delta and wc instead of reading as empty' {
+        if ($OnWindows) { throw 'SKIP: chmod 000 test runs on Unix.' }
+        $dir = Join-Path $WorkDir 'unreadable'
+        Add-File $dir 'secret.txt' (ConvertTo-Hex "alpha`n")
+        Add-File $dir 'other.txt' (ConvertTo-Hex "beta`n")
+        $secret = Join-Path $dir 'secret.txt'
+        $other = Join-Path $dir 'other.txt'
+        & chmod 000 $secret
+        try {
+            $enc = Read-PSProfileEncoded $secret
+            Assert-True ([bool]$enc.Error) 'Read-PSProfileEncoded did not report an error'
+            Assert-True ($null -eq $enc.Text) 'Read-PSProfileEncoded did not return null Text'
+            $rRg = Invoke-Captured { rg alpha $secret }
+            Assert-True ($rRg.Warn.Count -ge 1) 'rg gave no warning for unreadable file'
+            $rSd = Invoke-Captured { sd alpha beta $secret -Apply }
+            Assert-True ($rSd.Warn.Count -ge 1) 'sd gave no warning for unreadable file'
+            $rBat = Invoke-Captured { bat $secret }
+            Assert-True ($rBat.Err.Count -ge 1) 'bat gave no error for unreadable file'
+            $rDelta = Invoke-Captured { delta $secret $other }
+            Assert-True ($rDelta.Err.Count -ge 1) 'delta gave no error for unreadable file'
+            $rWc = Invoke-Captured { wc $secret }
+            Assert-True ($rWc.Err.Count -ge 1) 'wc gave no error for unreadable file'
+            Assert-Equal $rWc.Out.Count 0 'wc emitted counts for unreadable file'
+        } finally {
+            & chmod 644 $secret
+        }
+    }
+
+    Test-Case 'Test-PSProfileWholeShare blocks ancestors of ShareRoots' {
+        $parent = Join-Path $WorkDir 'share-ancestor'
+        $share = Join-Path $parent 'dept'
+        $sub = Join-Path $share 'sub'
+        $sibling = Join-Path $parent 'dept2'
+        New-Item -ItemType Directory -Path $sub, $sibling -Force | Out-Null
+        $kept = @{ ShareRoots = $global:ShareRoots; Roots = $global:PSProfileRoots }
+        try {
+            $global:ShareRoots = @($share)
+            $global:PSProfileRoots = @(ConvertTo-PSProfileRoot $global:ShareRoots 3>$null)
+            Assert-True (Test-PSProfileWholeShare $share) 'share root itself should be blocked'
+            Assert-True (Test-PSProfileWholeShare $parent) 'ancestor of ShareRoots should be blocked'
+            Assert-True (-not (Test-PSProfileWholeShare $sub)) 'child under ShareRoots should be allowed'
+            Assert-True (-not (Test-PSProfileWholeShare $sibling)) 'sibling prefix should be allowed'
+        } finally {
+            $global:ShareRoots = $kept.ShareRoots
+            $global:PSProfileRoots = $kept.Roots
+        }
+    }
+
+    Test-Case 'sd-undo lockfile blocks concurrent sd -Apply and sd-undo while active' {
+        $dir = Join-Path $WorkDir 'undo-lock'
+        Add-File $dir 'a.txt' (ConvertTo-Hex "alpha`n")
+        $a = Join-Path $dir 'a.txt'
+        $lock = $UndoDir + '.lock'
+        Set-Content -LiteralPath $lock -Value "$PID" -Encoding Ascii
+        try {
+            $rSd = Invoke-Captured { sd alpha beta $a -Apply }
+            Assert-True ($rSd.Warn.Count -ge 1) 'sd -Apply should warn when undo lock is held'
+            Assert-Equal (Get-Hex $a) (ConvertTo-Hex "alpha`n") 'file should remain unchanged while locked'
+            $rUndo = Invoke-Captured { sd-undo }
+            Assert-True ($rUndo.Err.Count -ge 1) 'sd-undo should error when undo lock is held'
+        } finally {
+            Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    Test-Case 'rg -Office warns on corrupt docx and continues, and Join-PSProfilePart rejects path traversal' {
+        $dir = Join-Path $WorkDir 'office-safe'
+        Add-File $dir 'a-broken.docx' (ConvertTo-Hex 'not a zip file')
+        Add-File $dir 'z-plain.txt' (ConvertTo-Hex "needle-office`n")
+        $run = Invoke-Captured { rg needle-office $dir -Office }
+        Assert-Equal $run.Threw '' 'rg -Office should not throw on corrupt docx'
+        Assert-True ($run.Warn.Count -ge 1) 'rg -Office should warn on corrupt docx'
+        Assert-Equal $run.Out.Count 1 'rg -Office should continue and find match in z-plain.txt'
+        $okPart = Join-PSProfilePart $dir 'xl' 'worksheets/sheet1.xml'
+        Assert-True ($okPart.EndsWith('sheet1.xml')) "valid Join-PSProfilePart failed: $okPart"
+        $badTargets = @('', '   ', '../../etc/passwd', '/../escape.xml', 'C:\Windows\win.ini')
+        foreach ($bt in $badTargets) {
+            $threw = $false
+            try { $null = Join-PSProfilePart $dir 'xl' $bt } catch { $threw = $true }
+            Assert-True $threw "Join-PSProfilePart did not reject '$bt'"
+        }
+    }
+
+    Test-Case 'z survives malformed z.txt lines and writes atomically with invariant decimal separator' {
+        $dir = Join-Path $WorkDir 'z-resilience'
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        Set-Content -LiteralPath $global:PSProfileZFile -Value @("bad-line`tnotanumber`t100", "$dir`t2.5`t1700000000") -Encoding UTF8
+        $db = Read-PSProfileZ
+        Assert-True ($db.ContainsKey($dir)) 'valid z entry was lost'
+        Assert-True (-not $db.ContainsKey('bad-line')) 'malformed z entry should be skipped'
+        Save-PSProfileZ @{ $dir = @{ Rank = 1.25; Time = 1700000000 } }
+        $raw = Get-Content -LiteralPath $global:PSProfileZFile -Raw -Encoding UTF8
+        Assert-True ($raw -match '1\.25') "expected invariant decimal 1.25 in z.txt, got: $raw"
+        Assert-Equal @(Get-ChildItem -LiteralPath (Split-Path -Parent $global:PSProfileZFile) -Filter 'z.txt.*.tmp' -ErrorAction SilentlyContinue).Count 0 'leftover z tmp files'
+    }
+
+    Test-Case 'fd -I avoids symlink loops and indexed fd respects gitignore, bad regex, and alternation anchors' {
+        $loopDir = Join-Path $WorkDir 'fd-loop'
+        New-Item -ItemType Directory -Path (Join-Path $loopDir 'sub') -Force | Out-Null
+        Add-File $loopDir 'sub/file.txt' (ConvertTo-Hex "x`n")
+        if (-not $OnWindows) {
+            & ln -s $loopDir (Join-Path $loopDir 'sub/back')
+            $rLoop = Invoke-Captured { fd -I file $loopDir }
+            Assert-Quiet $rLoop 'fd -I on symlink loop'
+            Assert-Equal $rLoop.Out.Count 1 'fd -I should not recurse into symlink loop'
+        }
+        $idxDir = Join-Path $WorkDir 'fd-indexed-audit'
+        New-Item -ItemType Directory -Path (Join-Path $idxDir '.git') -Force | Out-Null
+        Add-File $idxDir '.gitignore' (ConvertTo-Hex "ignored.txt`nign-dir/`n")
+        Add-File $idxDir 'foo-one.txt' (ConvertTo-Hex "x`n")
+        Add-File $idxDir 'bar-two.txt' (ConvertTo-Hex "x`n")
+        Add-File $idxDir 'xbar-three.txt' (ConvertTo-Hex "x`n")
+        Add-File $idxDir 'ignored.txt' (ConvertTo-Hex "x`n")
+        Add-File $idxDir 'ign-dir/deep.txt' (ConvertTo-Hex "x`n")
+        $kept = @{ DataDir = $global:PSProfileDataDir; ShareRoots = $global:ShareRoots; Roots = $global:PSProfileRoots; Cache = $global:PSProfileIndexCache }
+        try {
+            $global:PSProfileDataDir = Join-Path $WorkDir 'fd-idx-data'
+            New-Item -ItemType Directory -Path $global:PSProfileDataDir -Force | Out-Null
+            $global:ShareRoots = @($idxDir)
+            $global:PSProfileRoots = @(ConvertTo-PSProfileRoot $global:ShareRoots 3>$null)
+            $global:PSProfileIndexCache = @{}
+            Update-Index $idxDir
+            $rAlt = Invoke-Captured { fd 'foo|^bar' $idxDir }
+            Assert-Quiet $rAlt 'indexed fd alternation anchor'
+            Assert-Same @($rAlt.Out | ForEach-Object { ConvertTo-Rel $idxDir "$_" }) @('foo-one.txt', 'bar-two.txt') 'indexed fd foo|^bar'
+            $rGi = Invoke-Captured { fd 'ignored|deep' $idxDir }
+            Assert-Quiet $rGi 'indexed fd respects gitignore'
+            Assert-Equal $rGi.Out.Count 0 'indexed fd should skip gitignored files'
+            $rNoGi = Invoke-Captured { fd -I 'ignored|deep' $idxDir }
+            Assert-Quiet $rNoGi 'indexed fd -I'
+            Assert-Same @($rNoGi.Out | ForEach-Object { ConvertTo-Rel $idxDir "$_" }) @('ignored.txt', 'ign-dir/deep.txt') 'indexed fd -I'
+            $rBad = Invoke-Captured { fd '[' $idxDir }
+            Assert-Equal $rBad.Threw '' 'fd invalid regex should not throw'
+            Assert-True ($rBad.Err.Count -ge 1) 'fd invalid regex should emit an error'
+        } finally {
+            $global:PSProfileDataDir = $kept.DataDir
+            $global:ShareRoots = $kept.ShareRoots
+            $global:PSProfileRoots = $kept.Roots
+            $global:PSProfileIndexCache = $kept.Cache
+        }
+    }
+
+    Test-Case 'Get-PSProfileDiff caps edit distance and falls back cleanly to whole-hunk diff' {
+        $a = @(1..30 | ForEach-Object { "left-$_" }) + @('shared-middle') + @(31..60 | ForEach-Object { "left-$_" })
+        $b = @(1..30 | ForEach-Object { "right-$_" }) + @('shared-middle') + @(31..60 | ForEach-Object { "right-$_" })
+        $ops = @(Get-PSProfileDiff $a $b -MaxEditDistance 10)
+        $same = @($ops | Where-Object { $_.T -eq ' ' })
+        $dels = @($ops | Where-Object { $_.T -eq '-' })
+        $adds = @($ops | Where-Object { $_.T -eq '+' })
+        Assert-Equal $same.Count 0 'capped fallback should emit whole core as a single hunk'
+        Assert-Equal $dels.Count 61 'fallback deletion count'
+        Assert-Equal $adds.Count 61 'fallback addition count'
+    }
 } finally {
     foreach ($k in $saved.Keys) { Set-Item -LiteralPath "Env:$k" -Value $saved[$k] }
     if (-not $Keep) { Remove-Item -LiteralPath $WorkDir -Recurse -Force -ErrorAction SilentlyContinue }
