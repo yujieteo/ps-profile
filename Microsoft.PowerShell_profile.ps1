@@ -321,6 +321,107 @@ $global:PSProfileRoots = @(ConvertTo-PSProfileRoot $global:ShareRoots)
 $global:PSProfileIndexBuilder = {
     param([string]$RootList, [string]$DataDir, [string]$Start, [int]$PauseMs, [int]$MaxAgeHours)
     $saveIntervalSeconds = 120
+
+    # Local helpers stay inside this scriptblock so Start-Job runs without loading the profile.
+    function Write-IndexSnapshot([string]$Base, [string]$Sep, [hashtable]$Old, [hashtable]$New, [string]$FromLower, [string]$PrefixLower, $Visited) {
+        $keep = foreach ($k in $Old.Keys) {
+            if ($Visited) {
+                if (-not $Visited.ContainsKey($k)) { $Old[$k] }
+                continue
+            }
+            $kl = $k.ToLower()
+            if ($kl -ne $FromLower -and -not $kl.StartsWith($PrefixLower)) { $Old[$k] }
+        }
+        $all = @($keep) + @(for ($q = 0; $q -lt $New.Count; $q++) { $New[$q] })
+        Set-Content -LiteralPath "$Base.state.tmp" -Value $all -Encoding UTF8
+        Move-Item -LiteralPath "$Base.state.tmp" -Destination "$Base.state" -Force
+        $paths = foreach ($line in $all) {
+            $f = $line.Split("`t")
+            "`t`t" + $f[1]
+            if (-not $f[2]) { continue }
+            $n = $f[2].Split('|')
+            for ($j = 0; $j + 2 -lt $n.Count; $j += 3) { $n[$j + 2] + "`t" + $n[$j + 1] + "`t" + $f[1] + $Sep + $n[$j] }
+        }
+        Set-Content -LiteralPath "$Base.idx.tmp" -Value $paths -Encoding UTF8
+        Move-Item -LiteralPath "$Base.idx.tmp" -Destination "$Base.idx" -Force
+    }
+
+    function Read-DirStateLine([string]$Dir, [string]$CachedLine) {
+        $item = Get-Item -LiteralPath $Dir -Force -ErrorAction SilentlyContinue
+        if (-not $item) { return $null }
+        $ticks = '' + $item.LastWriteTimeUtc.Ticks
+        if ($CachedLine -and $CachedLine.Split("`t")[0] -eq $ticks) { return $CachedLine }
+        $kids = @(Get-ChildItem -LiteralPath $Dir -Force -ErrorAction SilentlyContinue -ErrorVariable listErr)
+        if ($listErr.Count) { return $null }
+        $files = @(foreach ($k in $kids) {
+            if (-not $k.PSIsContainer) { $k.Name + '|' + $k.Length + '|' + $k.LastWriteTimeUtc.Ticks }
+        }) -join '|'
+        $subs = @(foreach ($k in $kids) {
+            if ($k.PSIsContainer -and -not ([int]$k.Attributes -band 1024)) { $k.Name }
+        }) -join '|'
+        "$ticks`t$Dir`t$files`t$subs"
+    }
+
+    function Update-RootIndex([string]$Root, [string]$Base, [string]$Start, [int]$PauseMs, [int]$MaxAgeHours, [int]$SaveIntervalSeconds) {
+        $sep = '\'
+        if ($Root.StartsWith('/')) { $sep = '/' }
+        if ($MaxAgeHours -gt 0) {
+            $existing = Get-Item -LiteralPath "$Base.idx" -ErrorAction SilentlyContinue
+            if ($existing -and -not (Test-Path -LiteralPath "$Base.partial") -and $existing.LastWriteTime -gt (Get-Date).AddHours(-$MaxAgeHours)) { return }
+        }
+        $from = if ($Start) { $Start } else { $Root }
+        if (-not (Get-Item -LiteralPath $from -Force -ErrorAction SilentlyContinue)) {
+            Write-Warning "Index: '$from' is not reachable. The old index stays."
+            return
+        }
+        $fromLower = $from.ToLower()
+        $prefixLower = $fromLower + $sep
+
+        $old = @{}
+        if (Test-Path -LiteralPath "$Base.state") {
+            foreach ($line in (Get-Content -LiteralPath "$Base.state" -Encoding UTF8 -ReadCount 0)) {
+                $old[$line.Split("`t")[1]] = $line
+            }
+        }
+
+        Set-Content -LiteralPath "$Base.partial" -Value 'partial' -Encoding UTF8
+        $nextSave = (Get-Date).AddSeconds($SaveIntervalSeconds)
+
+        $queue = @{}
+        $head = 0
+        $tail = 0
+        $queue[$tail++] = $from
+        $done = @{}
+        $new = @{}
+        while ($head -lt $tail) {
+            $dir = $queue[$head]
+            $queue.Remove($head)
+            $head++
+            if ($PauseMs) { Start-Sleep -Milliseconds $PauseMs }
+            if ((Get-Date) -gt $nextSave) {
+                Write-IndexSnapshot $Base $sep $old $new $fromLower $prefixLower $done
+                $nextSave = (Get-Date).AddSeconds($SaveIntervalSeconds)
+            }
+            $line = Read-DirStateLine $dir $old[$dir]
+            if ($null -eq $line) {
+                Write-Verbose "Index: '$dir' is not reachable. Its old lines and the old lines below it stay."
+                $dirLower = $dir.ToLower()
+                foreach ($k in @($old.Keys)) {
+                    $kl = $k.ToLower()
+                    if ($kl -eq $dirLower -or $kl.StartsWith($dirLower + $sep)) { $new[$new.Count] = $old[$k]; $done[$k] = $true }
+                }
+                continue
+            }
+            $new[$new.Count] = $line
+            $done[$dir] = $true
+            $subs = $line.Split("`t")[3]
+            if ($subs) { foreach ($s in $subs.Split('|')) { $queue[$tail++] = $dir + $sep + $s } }
+        }
+
+        Write-IndexSnapshot $Base $sep $old $new $fromLower $prefixLower $null
+        Remove-Item -LiteralPath "$Base.partial" -Force -ErrorAction SilentlyContinue
+    }
+
     $lock = Join-Path $DataDir 'index.lock'
     if (Test-Path -LiteralPath $lock) {
         $owner = Get-Content -LiteralPath $lock -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -337,104 +438,7 @@ $global:PSProfileIndexBuilder = {
             if (-not $entry) { continue }
             $root, $base = $entry.Split("`t")
             if (-not $base) { continue }
-            $sep = '\'
-            if ($root.StartsWith('/')) { $sep = '/' }
-            if ($MaxAgeHours -gt 0) {
-                $i = Get-Item -LiteralPath "$base.idx" -ErrorAction SilentlyContinue
-                if ($i -and -not (Test-Path -LiteralPath "$base.partial") -and $i.LastWriteTime -gt (Get-Date).AddHours(-$MaxAgeHours)) { continue }
-            }
-            $from = $root
-            if ($Start) { $from = $Start }
-            if (-not (Get-Item -LiteralPath $from -Force -ErrorAction SilentlyContinue)) {
-                Write-Warning "Index: '$from' is not reachable. The old index stays."
-                continue
-            }
-            $fromLower = $from.ToLower()
-            $prefixLower = $fromLower + $sep
-
-            $old = @{}
-            if (Test-Path -LiteralPath "$base.state") {
-                foreach ($line in (Get-Content -LiteralPath "$base.state" -Encoding UTF8 -ReadCount 0)) {
-                    $old[$line.Split("`t")[1]] = $line
-                }
-            }
-
-            $save = {
-                param($New, $Visited)
-                $keep = foreach ($k in $old.Keys) {
-                    $kl = $k.ToLower()
-                    if ($Visited) {
-                        if (-not $Visited.ContainsKey($k)) { $old[$k] }
-                    } elseif ($kl -ne $fromLower -and -not $kl.StartsWith($prefixLower)) { $old[$k] }
-                }
-                $all = @($keep) + @(for ($q = 0; $q -lt $New.Count; $q++) { $New[$q] })
-                Set-Content -LiteralPath "$base.state.tmp" -Value $all -Encoding UTF8
-                Move-Item -LiteralPath "$base.state.tmp" -Destination "$base.state" -Force
-                $paths = foreach ($line in $all) {
-                    $f = $line.Split("`t")
-                    "`t`t" + $f[1]
-                    if ($f[2]) {
-                        $n = $f[2].Split('|')
-                        for ($j = 0; $j + 2 -lt $n.Count; $j += 3) { $n[$j + 2] + "`t" + $n[$j + 1] + "`t" + $f[1] + $sep + $n[$j] }
-                    }
-                }
-                Set-Content -LiteralPath "$base.idx.tmp" -Value $paths -Encoding UTF8
-                Move-Item -LiteralPath "$base.idx.tmp" -Destination "$base.idx" -Force
-            }
-            Set-Content -LiteralPath "$base.partial" -Value 'partial' -Encoding UTF8
-            $nextSave = (Get-Date).AddSeconds($saveIntervalSeconds)
-
-            $queue = @{}
-            $head = 0
-            $tail = 0
-            $queue[$tail++] = $from
-            $done = @{}
-            $new = @{}
-            while ($head -lt $tail) {
-                $dir = $queue[$head]
-                $queue.Remove($head)
-                $head++
-                if ($PauseMs) { Start-Sleep -Milliseconds $PauseMs }
-                if ((Get-Date) -gt $nextSave) {
-                    & $save $new $done
-                    $nextSave = (Get-Date).AddSeconds($saveIntervalSeconds)
-                }
-                $line = $old[$dir]
-                $item = Get-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
-                $failed = -not $item
-                if ($item) {
-                    $ticks = '' + $item.LastWriteTimeUtc.Ticks
-                    if (-not $line -or $line.Split("`t")[0] -ne $ticks) {
-                        $kids = @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue -ErrorVariable listErr)
-                        if ($listErr.Count) { $failed = $true }
-                        else {
-                            $files = @(foreach ($k in $kids) {
-                                if (-not $k.PSIsContainer) { $k.Name + '|' + $k.Length + '|' + $k.LastWriteTimeUtc.Ticks }
-                            }) -join '|'
-                            $subs = @(foreach ($k in $kids) {
-                                if ($k.PSIsContainer -and -not ([int]$k.Attributes -band 1024)) { $k.Name }
-                            }) -join '|'
-                            $line = "$ticks`t$dir`t$files`t$subs"
-                        }
-                    }
-                }
-                if ($failed) {
-                    Write-Verbose "Index: '$dir' is not reachable. Its old lines and the old lines below it stay."
-                    $dirLower = $dir.ToLower()
-                    foreach ($k in @($old.Keys)) {
-                        $kl = $k.ToLower()
-                        if ($kl -eq $dirLower -or $kl.StartsWith($dirLower + $sep)) { $new[$new.Count] = $old[$k]; $done[$k] = $true }
-                    }
-                    continue
-                }
-                $new[$new.Count] = $line
-                $done[$dir] = $true
-                $subs = $line.Split("`t")[3]
-                if ($subs) { foreach ($s in $subs.Split('|')) { $queue[$tail++] = $dir + $sep + $s } }
-            }
-
-            & $save $new $null
-            Remove-Item -LiteralPath "$base.partial" -Force -ErrorAction SilentlyContinue
+            Update-RootIndex $root $base $Start $PauseMs $MaxAgeHours $saveIntervalSeconds
         }
         # Version 2.0.0 and before named the files idx2_*. Two roots could share one name, so the profile does not read them.
         Get-ChildItem -LiteralPath $DataDir -Filter 'idx2_*' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
