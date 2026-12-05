@@ -121,12 +121,6 @@ function global:Read-PSProfileEncoded {
     @{ Text = $text; Enc = $enc; Bom = $bom; Error = $null }
 }
 
-function global:Read-PSProfileText {
-    [OutputType([string])]
-    param([string]$Path)
-    (Read-PSProfileEncoded $Path).Text
-}
-
 function global:Split-PSProfileLines([string]$Text) {
     $lines = $Text -split '\r?\n'
     if ($lines.Count -gt 1 -and $lines[-1] -eq '') { $lines = $lines[0..($lines.Count - 2)] }

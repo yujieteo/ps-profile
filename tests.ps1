@@ -15,11 +15,6 @@ if ("$($ExecutionContext.SessionState.LanguageMode)" -eq 'FullLanguage') {
     $ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'
 }
 
-# The README and the CHANGELOG are read from the folder of the profile, so that a profile from another place is compared with its own files.
-$DocDir = ''
-$resolvedProfile = Resolve-Path -LiteralPath $ProfilePath -ErrorAction SilentlyContinue
-if ($resolvedProfile) { $DocDir = Split-Path -Parent $resolvedProfile.ProviderPath }
-
 $OnWindows = ($PSVersionTable.PSVersion.Major -lt 6) -or $IsWindows
 if ($PSVersionTable.PSVersion.Major -lt 6) { $ByteArgs = @{ Encoding = 'Byte' } } else { $ByteArgs = @{ AsByteStream = $true } }
 $E9 = [string][char]0xE9
