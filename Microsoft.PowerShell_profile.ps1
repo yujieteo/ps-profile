@@ -199,6 +199,78 @@ function global:Get-PSProfileRunText {
     ConvertFrom-PSProfileXmlText (@($parts) -join '')
 }
 
+function global:Read-PSProfileDocx([string]$Root) {
+    $xml = Get-Content -LiteralPath (Join-Path $Root 'word/document.xml') -Raw -Encoding UTF8 -ErrorAction Stop
+    foreach ($p in [regex]::Matches($xml, '(?s)<w:p[ >].*?</w:p>')) {
+        $t = Get-PSProfileRunText $p.Value
+        if ($t.Trim()) { $t }
+    }
+}
+
+function global:Get-PSProfileXlsxCellValue([string]$Type, [string]$Body, [string[]]$SharedStrings) {
+    if ($Type -eq 'inlineStr') {
+        $t = foreach ($m in [regex]::Matches($Body, '<t(?:\s[^>]*)?>([^<]*)</t>')) { $m.Groups[1].Value }
+        return ConvertFrom-PSProfileXmlText (@($t) -join '')
+    }
+    $v = ''
+    if ($Body -match '<v>([^<]*)</v>') { $v = ConvertFrom-PSProfileXmlText $Matches[1] }
+    if ($Type -eq 's') {
+        if ($v -match '^\d+$' -and [int]$v -lt $SharedStrings.Count) { return $SharedStrings[[int]$v] }
+        return ''
+    }
+    if ($Type -eq 'b') {
+        if ($v -eq '1') { return 'TRUE' }
+        return 'FALSE'
+    }
+    $v
+}
+
+function global:Read-PSProfileXlsx([string]$Root) {
+    $ss = @()
+    $ssFile = Join-Path $Root 'xl/sharedStrings.xml'
+    if (Test-Path -LiteralPath $ssFile) {
+        $xml = Get-Content -LiteralPath $ssFile -Raw -Encoding UTF8 -ErrorAction Stop
+        $ss = @(foreach ($si in [regex]::Matches($xml, '(?s)<si>(.*?)</si>')) {
+            $t = foreach ($m in [regex]::Matches($si.Groups[1].Value, '<t(?:\s[^>]*)?>([^<]*)</t>')) { $m.Groups[1].Value }
+            ConvertFrom-PSProfileXmlText (@($t) -join '')
+        })
+    }
+    $rels = Get-PSProfileRels (Join-Path $Root 'xl/_rels/workbook.xml.rels')
+    $wb = Get-Content -LiteralPath (Join-Path $Root 'xl/workbook.xml') -Raw -Encoding UTF8 -ErrorAction Stop
+    foreach ($s in [regex]::Matches($wb, '<sheet\b[^>]*>')) {
+        $name = ConvertFrom-PSProfileXmlText (Get-PSProfileXmlAttr $s.Value 'name')
+        $file = Join-PSProfilePart $Root 'xl' $rels[(Get-PSProfileXmlAttr $s.Value 'r:id')]
+        $xml = Get-Content -LiteralPath $file -Raw -Encoding UTF8 -ErrorAction Stop
+        foreach ($c in [regex]::Matches($xml, '(?s)<c\b([^>]*?)(?:/>|>(.*?)</c>)')) {
+            $body = $c.Groups[2].Value
+            if (-not $body) { continue }
+            $type = Get-PSProfileXmlAttr $c.Groups[1].Value 't'
+            $v = Get-PSProfileXlsxCellValue $type $body $ss
+            if ($v -ne '') { '{0}!{1}: {2}' -f $name, (Get-PSProfileXmlAttr $c.Groups[1].Value 'r'), ($v -replace '\r?\n', ' ') }
+        }
+    }
+}
+
+function global:Read-PSProfilePptx([string]$Root) {
+    $rels = Get-PSProfileRels (Join-Path $Root 'ppt/_rels/presentation.xml.rels')
+    $pres = Get-Content -LiteralPath (Join-Path $Root 'ppt/presentation.xml') -Raw -Encoding UTF8 -ErrorAction Stop
+    $n = 0
+    foreach ($s in [regex]::Matches($pres, '<p:sldId\b[^>]*>')) {
+        $n++
+        $file = Join-PSProfilePart $Root 'ppt' $rels[(Get-PSProfileXmlAttr $s.Value 'r:id')]
+        $xml = Get-Content -LiteralPath $file -Raw -Encoding UTF8 -ErrorAction Stop
+        $shapes = $xml -split '<p:cNvPr\b'
+        for ($i = 1; $i -lt $shapes.Count; $i++) {
+            $name = ConvertFrom-PSProfileXmlText (Get-PSProfileXmlAttr ($shapes[$i] -replace '(?s)>.*', '') 'name')
+            $paras = foreach ($p in ($shapes[$i] -split '</a:p>')) {
+                $t = Get-PSProfileRunText $p
+                if ($t.Trim()) { $t }
+            }
+            if ($paras) { 'Slide {0} / {1}: {2}' -f $n, $name, (@($paras) -join ' / ') }
+        }
+    }
+}
+
 function global:ConvertFrom-PSProfileOffice([string]$Path) {
     $ext = ([regex]::Match($Path, '\.[^.\\/]*$').Value).ToLower()
     $ProgressPreference = 'SilentlyContinue'
@@ -209,63 +281,9 @@ function global:ConvertFrom-PSProfileOffice([string]$Path) {
         Copy-Item -LiteralPath $Path -Destination $zip -ErrorAction Stop
         $x = Join-Path $tmp 'x'
         Expand-Archive -LiteralPath $zip -DestinationPath $x -Force -ErrorAction Stop
-        if ($ext -eq '.docx') {
-            $xml = Get-Content -LiteralPath (Join-Path $x 'word/document.xml') -Raw -Encoding UTF8 -ErrorAction Stop
-            foreach ($p in [regex]::Matches($xml, '(?s)<w:p[ >].*?</w:p>')) {
-                $t = Get-PSProfileRunText $p.Value
-                if ($t.Trim()) { $t }
-            }
-        } elseif ($ext -eq '.xlsx') {
-            $ss = @()
-            $ssFile = Join-Path $x 'xl/sharedStrings.xml'
-            if (Test-Path -LiteralPath $ssFile) {
-                $xml = Get-Content -LiteralPath $ssFile -Raw -Encoding UTF8 -ErrorAction Stop
-                $ss = @(foreach ($si in [regex]::Matches($xml, '(?s)<si>(.*?)</si>')) {
-                    $t = foreach ($m in [regex]::Matches($si.Groups[1].Value, '<t(?:\s[^>]*)?>([^<]*)</t>')) { $m.Groups[1].Value }
-                    ConvertFrom-PSProfileXmlText (@($t) -join '')
-                })
-            }
-            $rels = Get-PSProfileRels (Join-Path $x 'xl/_rels/workbook.xml.rels')
-            $wb = Get-Content -LiteralPath (Join-Path $x 'xl/workbook.xml') -Raw -Encoding UTF8 -ErrorAction Stop
-            foreach ($s in [regex]::Matches($wb, '<sheet\b[^>]*>')) {
-                $name = ConvertFrom-PSProfileXmlText (Get-PSProfileXmlAttr $s.Value 'name')
-                $file = Join-PSProfilePart $x 'xl' $rels[(Get-PSProfileXmlAttr $s.Value 'r:id')]
-                $xml = Get-Content -LiteralPath $file -Raw -Encoding UTF8 -ErrorAction Stop
-                foreach ($c in [regex]::Matches($xml, '(?s)<c\b([^>]*?)(?:/>|>(.*?)</c>)')) {
-                    $body = $c.Groups[2].Value
-                    if (-not $body) { continue }
-                    $type = Get-PSProfileXmlAttr $c.Groups[1].Value 't'
-                    $v = ''
-                    if ($body -match '<v>([^<]*)</v>') { $v = ConvertFrom-PSProfileXmlText $Matches[1] }
-                    if ($type -eq 's') {
-                        if ($v -match '^\d+$' -and [int]$v -lt $ss.Count) { $v = $ss[[int]$v] } else { $v = '' }
-                    }
-                    elseif ($type -eq 'inlineStr') {
-                        $t = foreach ($m in [regex]::Matches($body, '<t(?:\s[^>]*)?>([^<]*)</t>')) { $m.Groups[1].Value }
-                        $v = ConvertFrom-PSProfileXmlText (@($t) -join '')
-                    } elseif ($type -eq 'b') { if ($v -eq '1') { $v = 'TRUE' } else { $v = 'FALSE' } }
-                    if ($v -ne '') { '{0}!{1}: {2}' -f $name, (Get-PSProfileXmlAttr $c.Groups[1].Value 'r'), ($v -replace '\r?\n', ' ') }
-                }
-            }
-        } elseif ($ext -eq '.pptx') {
-            $rels = Get-PSProfileRels (Join-Path $x 'ppt/_rels/presentation.xml.rels')
-            $pres = Get-Content -LiteralPath (Join-Path $x 'ppt/presentation.xml') -Raw -Encoding UTF8 -ErrorAction Stop
-            $n = 0
-            foreach ($s in [regex]::Matches($pres, '<p:sldId\b[^>]*>')) {
-                $n++
-                $file = Join-PSProfilePart $x 'ppt' $rels[(Get-PSProfileXmlAttr $s.Value 'r:id')]
-                $xml = Get-Content -LiteralPath $file -Raw -Encoding UTF8 -ErrorAction Stop
-                $shapes = $xml -split '<p:cNvPr\b'
-                for ($i = 1; $i -lt $shapes.Count; $i++) {
-                    $name = ConvertFrom-PSProfileXmlText (Get-PSProfileXmlAttr ($shapes[$i] -replace '(?s)>.*', '') 'name')
-                    $paras = foreach ($p in ($shapes[$i] -split '</a:p>')) {
-                        $t = Get-PSProfileRunText $p
-                        if ($t.Trim()) { $t }
-                    }
-                    if ($paras) { 'Slide {0} / {1}: {2}' -f $n, $name, (@($paras) -join ' / ') }
-                }
-            }
-        }
+        if ($ext -eq '.docx') { Read-PSProfileDocx $x }
+        elseif ($ext -eq '.xlsx') { Read-PSProfileXlsx $x }
+        elseif ($ext -eq '.pptx') { Read-PSProfilePptx $x }
     } finally {
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }
