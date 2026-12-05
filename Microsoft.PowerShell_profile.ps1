@@ -1835,6 +1835,21 @@ function global:Restore-PSProfileUndo([hashtable]$Undo) {
     $Undo.Prev = ''
 }
 
+function global:Restore-PSProfileWriteFailure([string]$Path, [string]$Copy, [string]$OldHash, [string]$Why, [hashtable]$Undo) {
+    try {
+        if ((Get-PSProfileHash $Path) -ne $OldHash) {
+            Copy-PSProfileBytes $Copy $Path
+            if ((Get-PSProfileHash $Path) -ne $OldHash) { throw 'The bytes on disk are not the original.' }
+        }
+        Write-Warning "sd: could not write '$Path'. The file has its original text. $Why"
+    } catch {
+        Write-Warning "sd: could not write '$Path' or put the original back. A copy of the original is at '$Copy'. $Why"
+        Complete-PSProfileUndo $Undo
+        return
+    }
+    Restore-PSProfileUndo $Undo
+}
+
 function global:Update-PSProfileTextFile {
     [OutputType([bool])]
     param($File, [hashtable]$Source, [string]$OldText, [string]$NewText, [hashtable]$Undo)
@@ -1865,19 +1880,7 @@ function global:Update-PSProfileTextFile {
             Write-PSProfileEncoded $path $NewText $Source $next
             if ((Get-PSProfileHash $path) -ne $newHash) { throw 'The bytes on disk are not the new text.' }
         } catch {
-            $why = $_.Exception.Message
-            try {
-                if ((Get-PSProfileHash $path) -ne $oldHash) {
-                    Copy-PSProfileBytes $copy $path
-                    if ((Get-PSProfileHash $path) -ne $oldHash) { throw 'The bytes on disk are not the original.' }
-                }
-                Write-Warning "sd: could not write '$path'. The file has its original text. $why"
-            } catch {
-                Write-Warning "sd: could not write '$path' or put the original back. A copy of the original is at '$copy'. $why"
-                Complete-PSProfileUndo $Undo
-                return $false
-            }
-            Restore-PSProfileUndo $Undo
+            Restore-PSProfileWriteFailure $path $copy $oldHash $_.Exception.Message $Undo
             return $false
         }
         Complete-PSProfileUndo $Undo
