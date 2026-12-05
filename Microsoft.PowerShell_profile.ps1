@@ -516,6 +516,23 @@ function global:Update-Index {
     & $global:PSProfileIndexBuilder (Get-PSProfileRootList $roots) $global:PSProfileDataDir $start 0 0
 }
 
+function global:ConvertTo-PSProfileGlobClass {
+    [OutputType([string])]
+    param([string]$Token)
+    $body = $Token.Substring(1, $Token.Length - 2)
+    $not = ''
+    if ($body.StartsWith('!') -or $body.StartsWith('^')) { $not = '^/'; $body = $body.Substring(1) }
+    $set = foreach ($c in [regex]::Matches($body, '\\.|.')) {
+        $x = $c.Value
+        if ($x.Length -eq 2) {
+            $ch = $x.Substring(1)
+            if ('\]^[-'.Contains($ch)) { '\' + $ch } else { $ch }
+        } elseif ('\]^['.Contains($x)) { '\' + $x }
+        else { $x }
+    }
+    '[' + $not + (@($set) -join '') + ']'
+}
+
 function global:ConvertTo-PSProfileIgnoreRule([string]$Line, [string]$Base, [string]$File) {
     $t = $Line.TrimEnd()
     if (-not $t -or $t.StartsWith('#')) { return }
@@ -544,28 +561,14 @@ function global:ConvertTo-PSProfileIgnoreRule([string]$Line, [string]$Base, [str
             elseif ($t.Substring($end, 1) -eq '/') { '(?:.*/)?'; $skipSlash = $true }
             else { '[^/]*' }
         } elseif ($v -eq '?') { '[^/]' }
-        elseif ($v.Length -gt 1 -and $v.StartsWith('[')) {
-            $body = $v.Substring(1, $v.Length - 2)
-            $not = ''
-            if ($body.StartsWith('!') -or $body.StartsWith('^')) { $not = '^/'; $body = $body.Substring(1) }
-            $set = foreach ($c in [regex]::Matches($body, '\\.|.')) {
-                $x = $c.Value
-                if ($x.Length -eq 2) {
-                    $x = $x.Substring(1)
-                    if ('\]^[-'.Contains($x)) { '\' + $x } else { $x }
-                } elseif ('\]^['.Contains($x)) { '\' + $x }
-                else { $x }
-            }
-            '[' + $not + (@($set) -join '') + ']'
-        } else { [regex]::Escape($v) }
+        elseif ($v.Length -gt 1 -and $v.StartsWith('[')) { ConvertTo-PSProfileGlobClass $v }
+        else { [regex]::Escape($v) }
     }
-    $prefix = '(?i)(?:^|/)'
-    if ($anchored) { $prefix = '(?i)^' }
+    $prefix = if ($anchored) { '(?i)^' } else { '(?i)(?:^|/)' }
     $rx = $prefix + (@($parts) -join '') + '$'
     if ($valid) { try { $null = '' -match $rx } catch { $valid = $false } }
     if (-not $valid) {
-        $where = ''
-        if ($File) { $where = " in '$File'" }
+        $where = if ($File) { " in '$File'" } else { '' }
         Write-Warning "The pattern '$($Line.TrimEnd())'$where is not valid. The profile does not use it."
         return
     }
