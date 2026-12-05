@@ -1349,6 +1349,57 @@ function global:cd {
     if ($args.Count -and $MyInvocation.CommandOrigin -eq 'Runspace' -and $loc.Provider.Name -eq 'FileSystem') { Add-PSProfileZ $loc.ProviderPath }
 }
 
+function global:Get-PSProfileDiffCore([string[]]$A, [string[]]$B, [int]$Pre, [int]$CoreA, [int]$CoreB, [int]$MaxEditDistance) {
+    if ($CoreA -eq 0) {
+        for ($j = 0; $j -lt $CoreB; $j++) { @{ T = '+'; A = $Pre; B = $Pre + $j } }
+        return
+    }
+    if ($CoreB -eq 0) {
+        for ($i = 0; $i -lt $CoreA; $i++) { @{ T = '-'; A = $Pre + $i; B = $Pre } }
+        return
+    }
+    $v = @{ 1 = 0 }
+    $trace = @{}
+    $done = $false
+    $limit = $CoreA + $CoreB
+    if ($MaxEditDistance -gt 0 -and $MaxEditDistance -lt $limit) { $limit = $MaxEditDistance }
+    for ($d = 0; -not $done -and $d -le $limit; $d++) {
+        $trace[$d] = $v.Clone()
+        for ($k = - $d; $k -le $d; $k += 2) {
+            if ($k -eq - $d -or ($k -ne $d -and $v[$k - 1] -lt $v[$k + 1])) { $x = $v[$k + 1] } else { $x = $v[$k - 1] + 1 }
+            $y = $x - $k
+            while ($x -lt $CoreA -and $y -lt $CoreB -and $A[$Pre + $x] -ceq $B[$Pre + $y]) { $x++; $y++ }
+            $v[$k] = $x
+            if ($x -ge $CoreA -and $y -ge $CoreB) { $done = $true; break }
+        }
+    }
+    if (-not $done) {
+        for ($i = 0; $i -lt $CoreA; $i++) { @{ T = '-'; A = $Pre + $i; B = $Pre } }
+        for ($j = 0; $j -lt $CoreB; $j++) { @{ T = '+'; A = $Pre + $CoreA; B = $Pre + $j } }
+        return
+    }
+    $x = $CoreA
+    $y = $CoreB
+    $rev = @(for ($d = $d - 1; $d -ge 0; $d--) {
+        $vd = $trace[$d]
+        $k = $x - $y
+        if ($k -eq - $d -or ($k -ne $d -and $vd[$k - 1] -lt $vd[$k + 1])) { $pk = $k + 1 } else { $pk = $k - 1 }
+        $px = $vd[$pk]
+        $py = $px - $pk
+        while ($x -gt $px -and $y -gt $py -and $x -gt 0 -and $y -gt 0) {
+            $x--; $y--
+            @{ T = ' '; A = $Pre + $x; B = $Pre + $y }
+        }
+        if ($d -gt 0) {
+            if ($x -eq $px) { @{ T = '+'; A = $Pre + $px; B = $Pre + $py } }
+            else { @{ T = '-'; A = $Pre + $px; B = $Pre + $py } }
+            $x = $px
+            $y = $py
+        }
+    })
+    for ($i = $rev.Count - 1; $i -ge 0; $i--) { $rev[$i] }
+}
+
 function global:Get-PSProfileDiff([string[]]$A, [string[]]$B, [int]$MaxEditDistance = 1000) {
     $lenA = $A.Count
     $lenB = $B.Count
@@ -1359,52 +1410,7 @@ function global:Get-PSProfileDiff([string[]]$A, [string[]]$B, [int]$MaxEditDista
     $coreA = $lenA - $pre - $suf
     $coreB = $lenB - $pre - $suf
     for ($i = 0; $i -lt $pre; $i++) { @{ T = ' '; A = $i; B = $i } }
-    if ($coreA -eq 0) {
-        for ($j = 0; $j -lt $coreB; $j++) { @{ T = '+'; A = $pre; B = $pre + $j } }
-    } elseif ($coreB -eq 0) {
-        for ($i = 0; $i -lt $coreA; $i++) { @{ T = '-'; A = $pre + $i; B = $pre } }
-    } else {
-        $v = @{ 1 = 0 }
-        $trace = @{}
-        $done = $false
-        $limit = $coreA + $coreB
-        if ($MaxEditDistance -gt 0 -and $MaxEditDistance -lt $limit) { $limit = $MaxEditDistance }
-        for ($d = 0; -not $done -and $d -le $limit; $d++) {
-            $trace[$d] = $v.Clone()
-            for ($k = - $d; $k -le $d; $k += 2) {
-                if ($k -eq - $d -or ($k -ne $d -and $v[$k - 1] -lt $v[$k + 1])) { $x = $v[$k + 1] } else { $x = $v[$k - 1] + 1 }
-                $y = $x - $k
-                while ($x -lt $coreA -and $y -lt $coreB -and $A[$pre + $x] -ceq $B[$pre + $y]) { $x++; $y++ }
-                $v[$k] = $x
-                if ($x -ge $coreA -and $y -ge $coreB) { $done = $true; break }
-            }
-        }
-        if (-not $done) {
-            for ($i = 0; $i -lt $coreA; $i++) { @{ T = '-'; A = $pre + $i; B = $pre } }
-            for ($j = 0; $j -lt $coreB; $j++) { @{ T = '+'; A = $pre + $coreA; B = $pre + $j } }
-        } else {
-            $x = $coreA
-            $y = $coreB
-            $rev = @(for ($d = $d - 1; $d -ge 0; $d--) {
-                $vd = $trace[$d]
-                $k = $x - $y
-                if ($k -eq - $d -or ($k -ne $d -and $vd[$k - 1] -lt $vd[$k + 1])) { $pk = $k + 1 } else { $pk = $k - 1 }
-                $px = $vd[$pk]
-                $py = $px - $pk
-                while ($x -gt $px -and $y -gt $py -and $x -gt 0 -and $y -gt 0) {
-                    $x--; $y--
-                    @{ T = ' '; A = $pre + $x; B = $pre + $y }
-                }
-                if ($d -gt 0) {
-                    if ($x -eq $px) { @{ T = '+'; A = $pre + $px; B = $pre + $py } }
-                    else { @{ T = '-'; A = $pre + $px; B = $pre + $py } }
-                    $x = $px
-                    $y = $py
-                }
-            })
-            for ($i = $rev.Count - 1; $i -ge 0; $i--) { $rev[$i] }
-        }
-    }
+    Get-PSProfileDiffCore $A $B $pre $coreA $coreB $MaxEditDistance
     for ($i = 0; $i -lt $suf; $i++) { @{ T = ' '; A = $lenA - $suf + $i; B = $lenB - $suf + $i } }
 }
 
@@ -1433,6 +1439,51 @@ function global:Write-PSProfileSideRow($LeftNo, [string]$Left, [string]$LeftColo
     Write-Host ' | ' -ForegroundColor DarkGray -NoNewline
     Write-Host ('{0,5} ' -f $RightNo) -ForegroundColor DarkGray -NoNewline
     Write-Host (Format-PSProfileFit $Right $Width).TrimEnd() -ForegroundColor $RightColor
+}
+
+function global:Write-PSProfileDiffBlock([object[]]$Dels, [object[]]$Adds, [string[]]$A, [string[]]$B, [bool]$Side, [bool]$ToHost, [int]$Half) {
+    if ($Side) {
+        $count = $Dels.Count
+        if ($Adds.Count -gt $count) { $count = $Adds.Count }
+        for ($p = 0; $p -lt $count; $p++) {
+            $leftNo = ''
+            $leftText = ''
+            $rightNo = ''
+            $rightText = ''
+            if ($p -lt $Dels.Count) { $leftNo = $Dels[$p].A + 1; $leftText = $A[$Dels[$p].A] }
+            if ($p -lt $Adds.Count) { $rightNo = $Adds[$p].B + 1; $rightText = $B[$Adds[$p].B] }
+            Write-PSProfileSideRow $leftNo $leftText 'Red' $rightNo $rightText 'Green' $Half
+        }
+        return
+    }
+    if (-not $ToHost) {
+        foreach ($d in $Dels) { '-' + $A[$d.A] }
+        foreach ($d in $Adds) { '+' + $B[$d.B] }
+        return
+    }
+    $pairs = $Dels.Count
+    if ($Adds.Count -lt $pairs) { $pairs = $Adds.Count }
+    $delLines = @()
+    $addLines = @()
+    for ($p = 0; $p -lt $pairs; $p++) {
+        $ta = @([regex]::Matches($A[$Dels[$p].A], '\w+|\s+|[^\w\s]') | ForEach-Object { $_.Value })
+        $tb = @([regex]::Matches($B[$Adds[$p].B], '\w+|\s+|[^\w\s]') | ForEach-Object { $_.Value })
+        $ca = @{}
+        $cb = @{}
+        foreach ($w in (Get-PSProfileDiff $ta $tb)) {
+            if ($w.T -eq '-') { $ca[$w.A] = $true } elseif ($w.T -eq '+') { $cb[$w.B] = $true }
+        }
+        $delLines += , @($ta, $ca)
+        $addLines += , @($tb, $cb)
+    }
+    for ($p = 0; $p -lt $Dels.Count; $p++) {
+        if ($p -lt $pairs) { Write-PSProfileWordLine '-' $delLines[$p][0] $delLines[$p][1] 'DarkRed' 'Red' }
+        else { Write-Host ('-' + $A[$Dels[$p].A]) -ForegroundColor Red }
+    }
+    for ($p = 0; $p -lt $Adds.Count; $p++) {
+        if ($p -lt $pairs) { Write-PSProfileWordLine '+' $addLines[$p][0] $addLines[$p][1] 'DarkGreen' 'Green' }
+        else { Write-Host ('+' + $B[$Adds[$p].B]) -ForegroundColor Green }
+    }
 }
 
 function global:delta {
@@ -1508,48 +1559,7 @@ function global:delta {
             while ($i -le $e -and $ops[$i].T -eq '-') { $dels += $ops[$i]; $i++ }
             $adds = @()
             while ($i -le $e -and $ops[$i].T -eq '+') { $adds += $ops[$i]; $i++ }
-            if ($side) {
-                $count = $dels.Count
-                if ($adds.Count -gt $count) { $count = $adds.Count }
-                for ($p = 0; $p -lt $count; $p++) {
-                    $leftNo = ''
-                    $leftText = ''
-                    $rightNo = ''
-                    $rightText = ''
-                    if ($p -lt $dels.Count) { $leftNo = $dels[$p].A + 1; $leftText = $a[$dels[$p].A] }
-                    if ($p -lt $adds.Count) { $rightNo = $adds[$p].B + 1; $rightText = $b[$adds[$p].B] }
-                    Write-PSProfileSideRow $leftNo $leftText 'Red' $rightNo $rightText 'Green' $half
-                }
-                continue
-            }
-            if (-not $toHost) {
-                foreach ($d in $dels) { '-' + $a[$d.A] }
-                foreach ($d in $adds) { '+' + $b[$d.B] }
-                continue
-            }
-            $pairs = $dels.Count
-            if ($adds.Count -lt $pairs) { $pairs = $adds.Count }
-            $delLines = @()
-            $addLines = @()
-            for ($p = 0; $p -lt $pairs; $p++) {
-                $ta = @([regex]::Matches($a[$dels[$p].A], '\w+|\s+|[^\w\s]') | ForEach-Object { $_.Value })
-                $tb = @([regex]::Matches($b[$adds[$p].B], '\w+|\s+|[^\w\s]') | ForEach-Object { $_.Value })
-                $ca = @{}
-                $cb = @{}
-                foreach ($w in (Get-PSProfileDiff $ta $tb)) {
-                    if ($w.T -eq '-') { $ca[$w.A] = $true } elseif ($w.T -eq '+') { $cb[$w.B] = $true }
-                }
-                $delLines += , @($ta, $ca)
-                $addLines += , @($tb, $cb)
-            }
-            for ($p = 0; $p -lt $dels.Count; $p++) {
-                if ($p -lt $pairs) { Write-PSProfileWordLine '-' $delLines[$p][0] $delLines[$p][1] 'DarkRed' 'Red' }
-                else { Write-Host ('-' + $a[$dels[$p].A]) -ForegroundColor Red }
-            }
-            for ($p = 0; $p -lt $adds.Count; $p++) {
-                if ($p -lt $pairs) { Write-PSProfileWordLine '+' $addLines[$p][0] $addLines[$p][1] 'DarkGreen' 'Green' }
-                else { Write-Host ('+' + $b[$adds[$p].B]) -ForegroundColor Green }
-            }
+            Write-PSProfileDiffBlock $dels $adds $a $b $side $toHost $half
         }
     }
 }
