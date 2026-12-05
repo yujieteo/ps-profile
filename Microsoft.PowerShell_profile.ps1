@@ -1116,6 +1116,80 @@ function global:Format-PSProfileFit {
     $t.PadRight($Width)
 }
 
+function global:Select-PSProfileFzfCandidates([string[]]$Texts, [string]$Query, [int]$MaxRows) {
+    $tokens = @($Query -split '\s+' | Where-Object { $_ })
+    $cand = @(for ($i = 0; $i -lt $Texts.Count; $i++) { @{ Index = $i; Text = $Texts[$i] } })
+    $rxs = @(foreach ($tok in $tokens) {
+        $rx = (@($tok.ToCharArray() | ForEach-Object { [regex]::Escape([string]$_) })) -join '.*?'
+        if ($tok -match '[\\^$.|?*+()\[\]{}]') {
+            $valid = $true
+            try { $null = '' -match $tok } catch { $valid = $false }
+            if ($valid) { $rx = $tok }
+        }
+        '(?i)' + $rx
+    })
+    foreach ($rx in $rxs) { $cand = @($cand | Where-Object { $_.Text -match $rx }) }
+    $total = $cand.Count
+    if (-not $tokens.Count) {
+        return @{ Total = $total; Top = @($cand | Select-Object -First $MaxRows) }
+    }
+    if ($cand.Count -gt 5000) { $cand = $cand[0..4999] }
+    $lowerTokens = @(foreach ($tok in $tokens) { $tok.ToLower() })
+    $scored = foreach ($entry in $cand) {
+        $t = $entry.Text
+        $lower = $t.ToLower()
+        $leaf = $t.LastIndexOf('\')
+        if ($t.LastIndexOf('/') -gt $leaf) { $leaf = $t.LastIndexOf('/') }
+        $leaf++
+        $score = - $t.Length / 20
+        for ($k = 0; $k -lt $tokens.Count; $k++) {
+            $at = $lower.IndexOf($lowerTokens[$k])
+            if ($at -ge 0) { $score += 100 } else {
+                $m = [regex]::Match($t, $rxs[$k])
+                $at = $m.Index
+                $score -= $m.Length - $tokens[$k].Length
+            }
+            if ($at -ge $leaf) { $score += 50 }
+            if ($at -eq $leaf) { $score += 25 }
+            if ($at -eq 0 -or $t.Substring($at - 1, 1) -match '[^A-Za-z0-9]') { $score += 15 }
+        }
+        @{ Index = $entry.Index; Text = $t; Score = $score }
+    }
+    @{ Total = $total; Top = @($scored | Sort-Object { $_.Score } -Descending | Select-Object -First $MaxRows) }
+}
+
+function global:Show-PSProfileFzfView([object[]]$Top, [object[]]$Preview, [int]$Width) {
+    if (-not $Preview.Count) {
+        for ($i = 0; $i -lt $Top.Count; $i++) {
+            Write-Host ('{0,3} ' -f ('#' + ($i + 1))) -ForegroundColor Cyan -NoNewline
+            Write-Host ($Top[$i].Text -replace '\s*[\r\n]+\s*', ' ')
+        }
+        return
+    }
+    $lw = ($Width - $Width % 2) / 2 - 1
+    $rw = $Width - $lw - 4
+    $rows = $Top.Count
+    if ($Preview.Count -gt $rows) { $rows = $Preview.Count }
+    for ($i = 0; $i -lt $rows; $i++) {
+        if ($i -lt $Top.Count) {
+            Write-Host ('{0,3} ' -f ('#' + ($i + 1))) -ForegroundColor Cyan -NoNewline
+            Write-Host (Format-PSProfileFit $Top[$i].Text ($lw - 4) -End:($Top[$i].Text -match '[\\/]')) -NoNewline
+        } else {
+            Write-Host (''.PadRight($lw)) -NoNewline
+        }
+        Write-Host ' | ' -ForegroundColor DarkGray -NoNewline
+        if ($i -ge $Preview.Count) { Write-Host ''; continue }
+        $p = $Preview[$i]
+        $tw = $rw
+        if ($p.N) {
+            Write-Host ('{0,5} ' -f $p.N) -ForegroundColor DarkGray -NoNewline
+            $tw -= 6
+        }
+        $c = if ($p.Mark) { 'Yellow' } else { 'Gray' }
+        Write-Host (Format-PSProfileFit $p.Text $tw).TrimEnd() -ForegroundColor $c
+    }
+}
+
 function global:fzf {
     param([string]$Query = '')
     $items = @($input)
@@ -1139,80 +1213,14 @@ function global:fzf {
     if ($maxRows -lt 20) { $maxRows = 20 }
     if ($maxRows -gt 50) { $maxRows = 50 }
     while ($true) {
-        $tokens = @($Query -split '\s+' | Where-Object { $_ })
-        $cand = @(for ($i = 0; $i -lt $texts.Count; $i++) { @{ Index = $i; Text = $texts[$i] } })
-        $rxs = @(foreach ($tok in $tokens) {
-            $rx = (@($tok.ToCharArray() | ForEach-Object { [regex]::Escape([string]$_) })) -join '.*?'
-            if ($tok -match '[\\^$.|?*+()\[\]{}]') {
-                $valid = $true
-                try { $null = '' -match $tok } catch { $valid = $false }
-                if ($valid) { $rx = $tok }
-            }
-            '(?i)' + $rx
-        })
-        foreach ($rx in $rxs) { $cand = @($cand | Where-Object { $_.Text -match $rx }) }
-        $total = $cand.Count
-        if ($tokens.Count) {
-            if ($cand.Count -gt 5000) { $cand = $cand[0..4999] }
-            $lowerTokens = @(foreach ($tok in $tokens) { $tok.ToLower() })
-            $top = @(@(foreach ($entry in $cand) {
-                $t = $entry.Text
-                $lower = $t.ToLower()
-                $leaf = $t.LastIndexOf('\')
-                if ($t.LastIndexOf('/') -gt $leaf) { $leaf = $t.LastIndexOf('/') }
-                $leaf++
-                $score = - $t.Length / 20
-                for ($k = 0; $k -lt $tokens.Count; $k++) {
-                    $at = $lower.IndexOf($lowerTokens[$k])
-                    if ($at -ge 0) { $score += 100 } else {
-                        $m = [regex]::Match($t, $rxs[$k])
-                        $at = $m.Index
-                        $score -= $m.Length - $tokens[$k].Length
-                    }
-                    if ($at -ge $leaf) { $score += 50 }
-                    if ($at -eq $leaf) { $score += 25 }
-                    if ($at -eq 0 -or $t.Substring($at - 1, 1) -match '[^A-Za-z0-9]') { $score += 15 }
-                }
-                @{ Index = $entry.Index; Text = $t; Score = $score }
-            }) | Sort-Object { $_.Score } -Descending | Select-Object -First $maxRows)
-        } else {
-            $top = @($cand | Select-Object -First $maxRows)
-        }
+        $match = Select-PSProfileFzfCandidates $texts $Query $maxRows
+        $top = $match.Top
         $prev = @()
         if ($top.Count -and $width -ge 60) {
             $prev = @(Get-PSProfilePreview $items[$top[0].Index] $maxRows)
         }
-        Write-Host ('{0} of {1} match' -f $total, $texts.Count) -ForegroundColor DarkGray
-        if ($prev.Count) {
-            $lw = ($width - $width % 2) / 2 - 1
-            $rw = $width - $lw - 4
-            $rows = $top.Count
-            if ($prev.Count -gt $rows) { $rows = $prev.Count }
-            for ($i = 0; $i -lt $rows; $i++) {
-                if ($i -lt $top.Count) {
-                    Write-Host ('{0,3} ' -f ('#' + ($i + 1))) -ForegroundColor Cyan -NoNewline
-                    Write-Host (Format-PSProfileFit $top[$i].Text ($lw - 4) -End:($top[$i].Text -match '[\\/]')) -NoNewline
-                } else {
-                    Write-Host (''.PadRight($lw)) -NoNewline
-                }
-                Write-Host ' | ' -ForegroundColor DarkGray -NoNewline
-                if ($i -ge $prev.Count) { Write-Host ''; continue }
-                $p = $prev[$i]
-                $tw = $rw
-                if ($p.N) {
-                    Write-Host ('{0,5} ' -f $p.N) -ForegroundColor DarkGray -NoNewline
-                    $tw -= 6
-                }
-                $c = 'Gray'
-                if ($p.Mark) { $c = 'Yellow' }
-                Write-Host (Format-PSProfileFit $p.Text $tw).TrimEnd() -ForegroundColor $c
-            }
-        } else {
-            for ($i = 0; $i -lt $top.Count; $i++) {
-                Write-Host ('{0,3} ' -f ('#' + ($i + 1))) -ForegroundColor Cyan -NoNewline
-                Write-Host ($top[$i].Text -replace '\s*[\r\n]+\s*', ' ')
-            }
-        }
+        Write-Host ('{0} of {1} match' -f $match.Total, $texts.Count) -ForegroundColor DarkGray
+        Show-PSProfileFzfView $top $prev $width
         $r = Read-Host 'Type #number to pick, text to filter, Enter to quit'
         if (-not $r) { return }
         if ($r -match '^#(\d+)$' -and [int]$Matches[1] -ge 1 -and [int]$Matches[1] -le $top.Count) {
