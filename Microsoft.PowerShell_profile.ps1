@@ -1225,24 +1225,23 @@ function global:Read-PSProfileZ {
     [OutputType([hashtable])]
     param()
     $db = @{}
-    if (Test-Path -LiteralPath $global:PSProfileZFile) {
+    if (-not (Test-Path -LiteralPath $global:PSProfileZFile)) { return $db }
+    try {
+        $lines = @(Get-Content -LiteralPath $global:PSProfileZFile -Encoding UTF8 -ErrorAction Stop)
+    } catch {
+        Write-Warning "z: could not read '$global:PSProfileZFile'. $($_.Exception.Message)"
+        return $db
+    }
+    foreach ($line in $lines) {
+        if (-not $line) { continue }
+        $f = $line.Split("`t")
+        if ($f.Count -lt 3) { continue }
         try {
-            foreach ($line in @(Get-Content -LiteralPath $global:PSProfileZFile -Encoding UTF8 -ErrorAction Stop)) {
-                if (-not $line) { continue }
-                $f = $line.Split("`t")
-                if ($f.Count -ge 3) {
-                    try {
-                        $rank = [double]$f[1]
-                        $ts = [long]$f[2]
-                        if (-not [double]::IsNaN($rank) -and -not [double]::IsInfinity($rank)) {
-                            $db[$f[0]] = @{ Rank = $rank; Time = $ts }
-                        }
-                    } catch { continue }
-                }
-            }
-        } catch {
-            Write-Warning "z: could not read '$global:PSProfileZFile'. $($_.Exception.Message)"
-        }
+            $rank = [double]$f[1]
+            $ts = [long]$f[2]
+        } catch { continue }
+        if ([double]::IsNaN($rank) -or [double]::IsInfinity($rank)) { continue }
+        $db[$f[0]] = @{ Rank = $rank; Time = $ts }
     }
     $db
 }
