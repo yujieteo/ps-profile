@@ -1287,6 +1287,122 @@ try {
         Assert-Equal $dels.Count 61 'fallback deletion count'
         Assert-Equal $adds.Count 61 'fallback addition count'
     }
+
+    Test-Case 'ConvertFrom-PSProfileOffice extracts docx, xlsx and pptx text' {
+        $base = Join-Path $WorkDir 'office-char'
+        $docTree = Join-Path $base 'docx-tree'
+        Add-File $docTree 'word/document.xml' (ConvertTo-Hex '<w:document><w:body><w:p><w:r><w:t>Hello &amp; </w:t><w:tab/><w:t>&lt;world&gt;</w:t></w:r></w:p><w:p><w:r><w:t>   </w:t></w:r></w:p><w:p><w:r><w:t>Second</w:t></w:r></w:p></w:body></w:document>')
+        Add-File $base 'sample.docx' (ConvertTo-Hex 'stub')
+
+        $xlsTree = Join-Path $base 'xlsx-tree'
+        Add-File $xlsTree 'xl/sharedStrings.xml' (ConvertTo-Hex '<sst><si><t>Item &amp; Co</t></si><si><t>Line1</t><t>Line2</t></si></sst>')
+        Add-File $xlsTree 'xl/_rels/workbook.xml.rels' (ConvertTo-Hex '<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>')
+        Add-File $xlsTree 'xl/workbook.xml' (ConvertTo-Hex '<workbook><sheets><sheet name="Q1 &amp; Q2" r:id="rId1"/></sheets></workbook>')
+        Add-File $xlsTree 'xl/worksheets/sheet1.xml' (ConvertTo-Hex '<worksheet><sheetData><row><c r="A1" t="s"><v>0</v></c><c r="B1" t="inlineStr"><is><t>In</t><t>line</t></is></c><c r="C1" t="b"><v>1</v></c><c r="D1" t="b"><v>0</v></c><c r="E1"><v>42</v></c><c r="F1"/></row></sheetData></worksheet>')
+        Add-File $base 'sample.xlsx' (ConvertTo-Hex 'stub')
+
+        $pptTree = Join-Path $base 'pptx-tree'
+        Add-File $pptTree 'ppt/_rels/presentation.xml.rels' (ConvertTo-Hex '<Relationships><Relationship Id="rId1" Target="slides/slide1.xml"/></Relationships>')
+        Add-File $pptTree 'ppt/presentation.xml' (ConvertTo-Hex '<p:presentation><p:sldIdLst><p:sldId r:id="rId1"/></p:sldIdLst></p:presentation>')
+        Add-File $pptTree 'ppt/slides/slide1.xml' (ConvertTo-Hex '<p:sld><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/></p:nvSpPr><p:txBody><a:p><a:r><a:t>Overview</a:t></a:r></a:p><a:p><a:r><a:t>Summary</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>')
+        Add-File $base 'sample.pptx' (ConvertTo-Hex 'stub')
+
+        Set-Item -LiteralPath 'Function:global:Expand-Archive' -Value {
+            param([string]$LiteralPath, [string]$DestinationPath, [switch]$Force)
+            New-Item -ItemType Directory -Path $DestinationPath -Force | Out-Null
+            Copy-Item -LiteralPath @(Get-ChildItem -LiteralPath $global:PSProfileTestOfficeTree -Force | ForEach-Object { $_.FullName }) -Destination $DestinationPath -Recurse -Force
+        }
+        try {
+            $global:PSProfileTestOfficeTree = $docTree
+            $docLines = @(ConvertFrom-PSProfileOffice (Join-Path $base 'sample.docx'))
+            Assert-Equal ($docLines -join '|') ("Hello & `t<world>|Second") 'docx paragraphs'
+
+            $global:PSProfileTestOfficeTree = $xlsTree
+            $xlsLines = @(ConvertFrom-PSProfileOffice (Join-Path $base 'sample.xlsx'))
+            Assert-Equal ($xlsLines -join '|') 'Q1 & Q2!A1: Item & Co|Q1 & Q2!B1: Inline|Q1 & Q2!C1: TRUE|Q1 & Q2!D1: FALSE|Q1 & Q2!E1: 42' 'xlsx cells'
+
+            $global:PSProfileTestOfficeTree = $pptTree
+            $pptLines = @(ConvertFrom-PSProfileOffice (Join-Path $base 'sample.pptx'))
+            Assert-Equal ($pptLines -join '|') 'Slide 1 / Title 1: Overview / Summary' 'pptx shapes'
+        } finally {
+            Remove-Item -LiteralPath 'Function:global:Expand-Archive' -Force -ErrorAction SilentlyContinue
+            Remove-Variable -Name PSProfileTestOfficeTree -Scope Global -ErrorAction SilentlyContinue
+        }
+    }
+
+    Test-Case 'PSProfileIndexBuilder handles subtree refresh, unreadable subdirs and active lock' {
+        $root = Join-Path $WorkDir 'idx-char'
+        $subA = Join-Path $root 'subA'
+        $subB = Join-Path $root 'subB'
+        Add-File $subA 'one.txt' (ConvertTo-Hex "x`n")
+        Add-File $subB 'two.txt' (ConvertTo-Hex "x`n")
+        $data = Join-Path $WorkDir 'idx-char-data'
+        New-Item -ItemType Directory -Path $data -Force | Out-Null
+        $kept = @{ DataDir = $global:PSProfileDataDir; ShareRoots = $global:ShareRoots; Roots = $global:PSProfileRoots; Cache = $global:PSProfileIndexCache }
+        try {
+            $global:PSProfileDataDir = $data
+            $global:ShareRoots = @($root)
+            $global:PSProfileRoots = @(ConvertTo-PSProfileRoot $global:ShareRoots 3>$null)
+            $global:PSProfileIndexCache = @{}
+            Update-Index
+            Assert-Same @((fd . $root -t f) | ForEach-Object { ConvertTo-Rel $root "$_" }) @('subA/one.txt', 'subB/two.txt') 'initial indexed files'
+
+            Add-File $subA 'three.txt' (ConvertTo-Hex "x`n")
+            Add-File $subB 'ignored-until-full.txt' (ConvertTo-Hex "x`n")
+            Update-Index $subA
+            Assert-Same @((fd . $root -t f) | ForEach-Object { ConvertTo-Rel $root "$_" }) @('subA/one.txt', 'subA/three.txt', 'subB/two.txt') 'subtree refresh keeps sibling entries'
+
+            if (-not $OnWindows) {
+                & chmod 000 $subB
+                try {
+                    Update-Index
+                    Assert-Same @((fd . $root -t f -I) | ForEach-Object { ConvertTo-Rel $root "$_" }) @('subA/one.txt', 'subA/three.txt', 'subB/two.txt') 'unreadable subdir preserves old entries'
+                } finally {
+                    & chmod 755 $subB
+                }
+            }
+
+            $lock = Join-Path $data 'index.lock'
+            Set-Content -LiteralPath $lock -Value "$PID" -Encoding Ascii
+            try {
+                $locked = Invoke-Captured { Update-Index }
+                Assert-True (@($locked.Warn) -match 'already running').Count 'active lock should warn'
+            } finally {
+                Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue
+            }
+        } finally {
+            $global:PSProfileDataDir = $kept.DataDir
+            $global:ShareRoots = $kept.ShareRoots
+            $global:PSProfileRoots = $kept.Roots
+            $global:PSProfileIndexCache = $kept.Cache
+        }
+    }
+
+    Test-Case 'Get-PSProfileDiff handles empty inputs and delta splits distant hunks' {
+        $onlyAdds = @(Get-PSProfileDiff @() @('x', 'y'))
+        Assert-Equal (@($onlyAdds | ForEach-Object { $_.T }) -join '') '++' 'empty left yields adds'
+        $onlyDels = @(Get-PSProfileDiff @('x', 'y') @())
+        Assert-Equal (@($onlyDels | ForEach-Object { $_.T }) -join '') '--' 'empty right yields dels'
+        $leftLines = @('change1') + @(1..10 | ForEach-Object { "same$_" }) + @('change2')
+        $rightLines = @('CHANGE1') + @(1..10 | ForEach-Object { "same$_" }) + @('CHANGE2')
+        $fa = Join-Path $WorkDir 'delta-hunks-a.txt'
+        $fb = Join-Path $WorkDir 'delta-hunks-b.txt'
+        Set-Content -LiteralPath $fa -Value $leftLines -Encoding Ascii
+        Set-Content -LiteralPath $fb -Value $rightLines -Encoding Ascii
+        $run = Invoke-Captured { delta $fa $fb }
+        Assert-Quiet $run 'delta multi-hunk'
+        $headers = @($run.Out | Where-Object { $_ -like '@@ *' })
+        Assert-Equal ($headers -join ' | ') '@@ -1,4 +1,4 @@ | @@ -9,4 +9,4 @@' 'two separated hunk headers'
+    }
+
+    Test-Case 'Read-PSProfileZ skips short lines and non-finite ranks' {
+        $dir = Join-Path $WorkDir 'z-char'
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        Set-Content -LiteralPath $global:PSProfileZFile -Value @("short`t1", "nan`tNaN`t100", "inf`tInfinity`t100", "$dir`t3.5`t1700000000") -Encoding UTF8
+        $db = Read-PSProfileZ
+        Assert-Equal $db.Count 1 'only valid entry should remain'
+        Assert-Equal $db[$dir].Rank 3.5 'valid rank'
+    }
 } finally {
     foreach ($k in $saved.Keys) { Set-Item -LiteralPath "Env:$k" -Value $saved[$k] }
     if (-not $Keep) { Remove-Item -LiteralPath $WorkDir -Recurse -Force -ErrorAction SilentlyContinue }
